@@ -22,7 +22,12 @@ dsh plugin --profile web add dsh-skill-graft
 
 ### 装完后第一句试试
 
-> 输入 `/graft add local:<你的技能目录>` 审计并导入本地 `SKILL.md` / `.mdc`，随后输入 `/graft list` 查看信任等级与分片状态，或在对话中让模型调用 `graft_search` 检索已嫁接技能。
+> 输入 `/graft add local:<你的技能目录>` 审计并导入本地 `SKILL.md` / `.mdc`，随后输入 `/graft info <name>` 查看审计、分片与遥测详情，或在对话中让模型调用 `graft_search` 检索已嫁接技能。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dsh-skill-graft-flow-v5-dark.svg">
+  <img alt="dsh-skill-graft 架构流程" src="docs/assets/dsh-skill-graft-flow-v5-light.svg" width="100%">
+</picture>
 
 ## 它是什么
 
@@ -78,11 +83,11 @@ dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-gr
 
 | 维度 | 说明 |
 | --- | --- |
-| 挂载组件 | `GraftSkillProvider`（rank `250`）、5 个双模工具（`graft_*`）、`/graft` 命令、`ctx.tools.guard`、`ctx.systemPrompt.context`（`.mdc` 被动规则）、`ctx.sessionProjections` |
+| 挂载组件 | `GraftSkillProvider`（rank `250`）、对外服务 `perrylinkSkillGraft`（双轨 `provideServiceCompat`）、5 个双模工具（`graft_*`）、`/graft` 命令、会话级 `ctx.tools.guard`、双层 KV-Cache `ctx.systemPrompt.context`（`order: 130/260` + `order: 265` 抗压缩锚点，`interpolate: false`） |
 | 声明权限 | `fs:read`、`fs:write`、`subprocess`、`network:egress`、`credentials:read`、`system-prompt:write`、`tools:register` |
-| 声明标签 | `prompt-modification`（仅用于按 `globs` 命中条件追加 `.mdc` 被动规则，不改写系统提示词前缀） |
-| 持久化路径 | `~/.dsh/skill-graft/store/<sha256>/`（`0o700`）与 `~/.dsh/skill-graft/dsh-skills-lock.json`（`0o600`） |
-| 运行时依赖 | 零第三方运行时依赖（纯 Node ESM，可选 `@deepseek-ai/cordis` peer 依赖，无原生编译） |
+| 声明标签 | `prompt-modification`（仅用于双层 `.mdc` 规则与 `<active_grafted_skills>` 抗压缩锚点追加，不改写系统提示词前缀） |
+| 持久化路径 | `~/.dsh/skill-graft/store/<sha256>/`（`0o700`）、`dsh-skills-lock.json`（`0o600`，原子写入）与 7 天遥测 `telemetry.json`（`0o600`，原子写入） |
+| 运行时依赖 | 零第三方运行时依赖（纯 Node ESM，导出零依赖同步 Standard Schema V1 `schema`，可选 `@deepseek-ai/cordis` peer 依赖；`abortSignalAny=0` 零监听泄漏） |
 
 ### 从 DSH Desktop 市场安装
 
@@ -90,12 +95,12 @@ dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-gr
 
 ## 核心能力
 
-- **多源发现与安全拆包**：支持深度 `<= 4` 的嵌套 `**/SKILL.md` 发现、Cursor `.cursor/rules/*.mdc` 规则路由、Claude Code 插件安全拆包（仅提取 `skills/` 与 `commands/`，剔除 `hooks`/`monitors`/`bin`/`workflows`），以及 `GIT_CONFIG_NOSYSTEM=1` 隔离浅克隆与 40 位 commit 锁定；ClawHub 自动剥离 `install`/`postinstall`/`requires.bins` 指令并强制入隔离区。
-- **Layer 1 供应链闸门与 v2 锁文件**：入库前执行 `SEC-001`–`SEC-010` 静态扫描，硬拦截路径穿越、符号链接越界、意外 `node_modules/`、Unicode bidi/隐藏字符与 `curl | sh`；高危告警自动降级为 `quarantined`（`modelInvocable: false`）；目录级 SHA-256 与 `skills.sh` v2 算法互通。
-- **PTC-First 适配与超长防截断分片**：自动检测 `run_code` PTC 模式并追加确定性 `tools.*` SDK 映射尾注；正文超过 `6,000` 字符时自动拆分为首屏目录（`<= 4,000` 字符）+ `graft_read_section` 按需分段加载，避开 DSH `8,192` 字符工具输出裁剪；支持安全读取 `references/` 附带文档并阻断 `../` 越界。
-- **单调硬护栏与无损冷恢复**：通过 `ctx.tools.guard()` 对 `disallowed-tools` 实施顺序无关的硬拦截（无法被上游 listener 绕过）；通过纯同步 `ctx.sessionProjections` 折叠器恢复会话级嫁接状态，零 `Session.append()` 事件写入。
-- **SHA-256 脚本审批与隔离 Fork 运行**：`graft_run_script` 校验 `realpath` 收容于 `scripts/` 内，首次执行经 `ctx.userQuestions.ask` 弹出带 SHA-256 摘要与倒计时的审批卡片，运行时擦除 `DSH_*` 等宿主敏感环境变量并支持 LEV-7 后台 Jobs；`graft_run_forked` 为 `context: fork` 技能创建带只读 `tools.guard` 的隔离 DSH 子代理。
-- **热配置与高频原生毕业**：内置 7 天使用遥测与脚本 CLI 标志提取，一键把高频外部脚本 Skill 编译为独立的 DSH `0.4.x` 原生 `dsh.bundle` 插件并写回锁文件 `graduatedBundle`。
+- **多源发现与安全拆包**：支持深度 `<= 4` 的嵌套 `**/SKILL.md` 发现、完整多行 YAML 列表/块标量解析、Cursor `.cursor/rules/*.mdc` 及独立 `.mdc` 目录直接导入（按文件名命名）、Claude Code 插件安全拆包（仅提取 `skills/` 与 `commands/`，剔除 `hooks`/`monitors`/`bin`/`workflows`），以及 `GIT_CONFIG_NOSYSTEM=1` 隔离浅克隆、参数白名单校验与 40 位 SHA 精确拉取；ClawHub 自动剥离 `install`/`postinstall`/`requires.bins` 指令并强制入隔离区。
+- **Layer 1 供应链闸门与原子 v2 锁文件**：入库前执行 `SEC-001`–`SEC-010` 静态扫描，硬拦截路径穿越、符号链接越界、意外 `node_modules/`、Unicode bidi/隐藏字符（放行合法文件首部 UTF-8 BOM）、`curl \ | sh` 跨行管道、PowerShell `iwr/irm | iex`（含反引号续行与 `-enc`）及 `base64 -d | sh`；锁文件与遥测统一走 `writeFileAtomic` 串行原子写入。
+- **中英文 BM25 检索、PTC 适配与防截断分片**：`graft_search` 内置零依赖字段加权 BM25（支持英文词干与中文双字切分）；自动检测 `run_code` PTC 模式并追加 `tools.*` SDK 尾注；正文超过 `6,000` 字符时按标题或 3,500 字符窗口分片，`graft_read_section` / `graft_run_script` 失败时附带可执行的 `recoveryHint` 恢复提示。
+- **会话级单调硬护栏、双层 KV-Cache `.mdc` 与抗压缩锚点**：`ctx.tools.guard()` 合并全局与会话作用域并自动绑定真实 `skill` 激活（带 128 会话 LRU）；`.mdc` 拆分为静态前缀槽（`order: 130` `alwaysApply`）与动态尾部槽（`order: 260` `globs`，支持 Windows/POSIX 路径归一化与 `**` 匹配），并新增 `order: 265` `<active_grafted_skills>` 槽位在上下文压缩后保留已激活技能与未读分片。
+- **SHA-256 脚本审批与隔离 Fork 运行**：`graft_run_script` 校验 `realpath` 收容于 `scripts/` 内，首次执行经 `ctx.userQuestions.ask` 弹出带 SHA-256 摘要与倒计时的审批卡片，运行时擦除 `DSH_*` 等宿主敏感环境变量（Windows 下保留 `SystemRoot`/`COMSPEC`/`PATHEXT`）并支持 LEV-7 后台 Jobs；`graft_run_forked` 为 `context: fork` 技能创建带只读 `tools.guard` 的隔离 DSH 子代理。
+- **持久化遥测与可运行原生毕业**：7 天使用遥测持久化到 `~/.dsh/skill-graft/telemetry.json`；`/graft graduate` 复制 `scripts/` 与 `SKILL.md` 并生成经 `ctx.subprocess.spawn` 可直接运行的原生 `dsh.bundle` 插件（默认不遮蔽原嫁接技能，传入 `--mask` 后再写入 `graduatedBundle`）。
 
 ## 工作原理
 
@@ -112,16 +117,20 @@ dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-gr
 
 | 入口类型 | 名称 | 并发安全 / 审批 | 作用说明 |
 | --- | --- | --- | --- |
-| 斜杠命令 | `/graft add <spec>` | 写锁文件 | 从 `local:`、`github:`、`skills.sh:`、`/.well-known/skills/` 或 `clawhub:` 审计并导入 Skill |
+| 斜杠命令 | `/graft add <spec>` | 写锁文件 | 从 `local:`、`github:`、`skills.sh:`、`/.well-known/skills/` 或 `clawhub:` 审计并导入 Skill（支持带引号空格路径） |
 | 斜杠命令 | `/graft list` | 只读 | 列出已嫁接 Skill、原型、信任等级与分片状态 |
+| 斜杠命令 | `/graft info <name>` | 只读 | 查看单个 Skill 的来源、分片规模、禁用工具、有损字段与 7 天遥测统计 |
+| 斜杠命令 | `/graft update [name]` | 写锁文件 | 重新拉取/审计并刷新单个或全部已嫁接 Skill |
+| 斜杠命令 | `/graft deactivate [name]` | 内存态 | 释放当前会话或全局激活的 `disallowed-tools` 硬权限护栏 |
 | 斜杠命令 | `/graft audit <dir>` | 只读 | 对指定本地目录执行 Layer 1 静态安全审计与 v2 SHA-256 计算 |
 | 斜杠命令 | `/graft trust <name> <tier>` | 写锁文件 | 热更新信任等级（`quarantined` / `sandboxed` / `trusted`）并持久化 |
-| 斜杠命令 | `/graft remove <name>` | 写锁文件 | 移除已嫁接 Skill 注册项并同步清理锁文件 |
-| 斜杠命令 | `/graft graduate <name> <outDir>` | 写磁盘 | 将高频 Skill 编译为独立 DSH `0.4.x` 原生 `dsh.bundle` |
-| 代理工具 | `graft_search` | 并发安全 | 按关键词、来源与原型检索已嫁接 Skill（默认排除 `quarantined`） |
-| 代理工具 | `graft_read_section` | 并发安全 | 按 `sectionId` 读取超长 Skill 分片，或按 `referencePath` 读取 `references/` 附带文档 |
+| 斜杠命令 | `/graft remove <name>` | 写锁文件 | 移除已嫁接 Skill 注册项、释放护栏并同步清理锁文件 |
+| 斜杠命令 | `/graft gc [--dry-run]` | 写磁盘 | 清理 `~/.dsh/skill-graft/store/` 中无引用的 64 位哈希孤儿快照（保留所有锁文件/内存态引用与非哈希目录） |
+| 斜杠命令 | `/graft graduate <name> <outDir> [--mask]` | 写磁盘 | 将高频 Skill（含 `scripts/`）编译为可直接运行的 DSH `0.4.x` 原生 `dsh.bundle`；加 `--mask` 后遮蔽原嫁接条目 |
+| 代理工具 | `graft_search` | 并发安全 | 零依赖中英文 BM25 字段加权检索已嫁接 Skill（默认排除 `quarantined`） |
+| 代理工具 | `graft_read_section` | 并发安全 | 按 `sectionId` 读取超长分片（冷缓存自愈 + 失败返回 `recoveryHint`）或读取 `references/` 附带文档 |
 | 代理工具 | `graft_inspect` | 并发安全 | 对本地 Skill 目录执行 Layer 1 静态审计与哈希计算 |
-| 代理工具 | `graft_run_script` | 非并发安全 · 需审批 | 在清理环境后的沙箱中执行经 SHA-256 审批的 `scripts/` 脚本，支持后台 Jobs |
+| 代理工具 | `graft_run_script` | 非并发安全 · 需审批 | 在清理环境后的沙箱中执行 SHA-256 审批脚本（支持后台 Jobs、`fiber.signal` 取消与 `recoveryHint`） |
 | 代理工具 | `graft_run_forked` | 并发安全 | 在只读 `tools.guard` 隔离的 DSH 子代理中运行 `context: fork` 技能 |
 
 ### 示例
@@ -165,8 +174,10 @@ Section or reference not found
 | --- | --- | --- |
 | `dshHome` | `$DSH_HOME` 或 `~/.dsh` | 内容寻址仓库与默认锁文件的根目录 |
 | `lockfilePath` | `<dshHome>/skill-graft/dsh-skills-lock.json` | 自定义锁文件路径；设为 `null` 或 `false` 时禁用磁盘持久化 |
+| `telemetryPath` | `<dirname(lockfilePath)>/telemetry.json` | 7 天遥测持久化路径；设为 `null` 或 `false` 时仅保留内存态 |
 | `storeRoot` | `<dshHome>/skill-graft/store` | 内容寻址仓库目录（自动创建为 `0o700`） |
 | `autoHydrate` | `true` | 启动时自动从锁文件恢复已嫁接技能与信任等级 |
+| `projectionStateSchema` | `undefined` | 可选 Zod schema；传入时向宿主 `ctx.sessionProjections` 注册持久化折叠器 |
 | `volatileConfig.defaultTimeoutMs` | `30000` | 远程拉取与脚本审批默认超时（毫秒） |
 | `volatileConfig.catalogBudgetChars` | `8000` | 技能目录索引字符预算 |
 | `volatileConfig.graduationCallThreshold7d` | `20` | 7 天调用次数达到该阈值时提示原生毕业 |
@@ -183,9 +194,9 @@ Section or reference not found
 
 | 方面 | 状态 |
 | --- | --- |
-| DeepSeek Harness | `^0.4.1-alpha.1`（已完成 `lab` 零报错激活与 `web` profile 5 步真机冒烟验收：`/graft add/list`、PTC `graft_search`、`references/` 分片与防穿越、`graft_run_script` SHA-256 审批与环境擦除、`ctx.tools.guard` 硬拦截） |
+| DeepSeek Harness | `^0.4.1-alpha.1`（已通过 `DSC-14` `DSH-ENTRY runtime` 运行时门禁、8 步 E2E 与 `web` profile PTC 真机冒烟验收：`/graft add/list/info/deactivate`、BM25 `graft_search`、`references/` 分片与防穿越、`recoveryHint`、`graft_run_script` SHA-256 审批与环境擦除、会话级 `ctx.tools.guard` 硬拦截） |
 | Node.js | `^24.22.3 \|\| >=26.13.1` |
-| Cordis ID | `perrylink-skill-graft`（Cordis 4.3，纯可选服务按需延迟挂载） |
+| Cordis ID | `perrylink-skill-graft`（Cordis 4.3 兼容并前瞻对齐 `4.0.0-rc.17`：双轨 `provide`、同步 Standard Schema V1 `schema`、`fiber.signal` 零泄漏取消） |
 | 平台 | Windows、macOS、Linux（纯 Node ESM，零原生二进制依赖） |
 | 模型 | 任意（支持默认 PTC `run_code` 模式与传统工具调用双模自适应） |
 
@@ -216,6 +227,6 @@ DSH 宿主已有原生 Skills 视图与审批卡片，生态中也有统一能�
 npm test
 ```
 
-> 自动化测试位于 `test/v01-core.test.mjs` 与 `test/v02-v10-full.test.mjs`（17 项核心与安全回归用例），真机冒烟脚本位于 `scripts/prepare-lab-smoke.mjs`。
+> 自动化测试位于 `test/v01-core.test.mjs` 与 `test/v02-v10-full.test.mjs`（34 项核心、安全与 Cordis 前瞻回归用例），端到端验证与真机冒烟脚本位于 `scripts/e2e-smoke.mjs` 与 `scripts/prepare-lab-smoke.mjs`。
 
-基于 **Apache-2.0** 许可证开源（见 [package.json](LICENSE)）。
+基于 **Apache-2.0** 许可证开源（见 [LICENSE](LICENSE)）。

@@ -20,7 +20,12 @@ dsh plugin --profile web add dsh-skill-graft
 
 ### First Thing to Try After Installing
 
-> Run `/graft add local:<your-skill-dir>` to audit and import a local `SKILL.md` / `.mdc`, then run `/graft list` to inspect its trust tier and chunking status, or ask the model to call `graft_search`.
+> Run `/graft add local:<your-skill-dir>` to audit and import a local `SKILL.md` / `.mdc`, then run `/graft info <name>` to inspect its audit, chunking, and telemetry details, or ask the model to call `graft_search`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dsh-skill-graft-flow-v5-dark.svg">
+  <img alt="dsh-skill-graft architecture flow" src="docs/assets/dsh-skill-graft-flow-v5-light.svg" width="100%">
+</picture>
 
 ## What It Is
 
@@ -76,11 +81,11 @@ dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-gr
 
 | Dimension | Details |
 | --- | --- |
-| Mounted surfaces | `GraftSkillProvider` (rank `250`), 5 dual-mode tools (`graft_*`), `/graft` command, `ctx.tools.guard`, `ctx.systemPrompt.context` (`.mdc` passive rules), `ctx.sessionProjections` |
+| Mounted surfaces | `GraftSkillProvider` (rank `250`), provided service `perrylinkSkillGraft` (dual-track `provideServiceCompat`), 5 dual-mode tools (`graft_*`), `/graft` command, session-scoped `ctx.tools.guard`, dual-layer KV-cache `ctx.systemPrompt.context` (`order: 130/260` + `order: 265` compaction anchor, `interpolate: false`) |
 | Declared capabilities | `fs:read`, `fs:write`, `subprocess`, `network:egress`, `credentials:read`, `system-prompt:write`, `tools:register` |
-| Declared labels | `prompt-modification` (used strictly for glob-matched `.mdc` passive rule injection; never rewrites system prompt prefix) |
-| Persistence paths | `~/.dsh/skill-graft/store/<sha256>/` (`0o700`) and `~/.dsh/skill-graft/dsh-skills-lock.json` (`0o600`) |
-| Runtime dependencies | Zero third-party runtime dependencies (pure Node ESM; optional `@deepseek-ai/cordis` peer; no native build) |
+| Declared labels | `prompt-modification` (used strictly for dual-layer `.mdc` passive rules and `<active_grafted_skills>` compaction anchor; never rewrites system prompt prefix) |
+| Persistence paths | `~/.dsh/skill-graft/store/<sha256>/` (`0o700`), atomic `dsh-skills-lock.json` (`0o600`), and atomic 7-day `telemetry.json` (`0o600`) |
+| Runtime dependencies | Zero third-party runtime dependencies (pure Node ESM; synchronous Standard Schema V1 `schema`; optional `@deepseek-ai/cordis` peer; `abortSignalAny=0` zero-leak cancellation) |
 
 ### Install from DSH Desktop Marketplace
 
@@ -88,12 +93,12 @@ All PerryLink plugins can be browsed in the built-in DSH Desktop marketplace: **
 
 ## Core Capabilities
 
-- **Multi-source discovery & safe unpacking**: Discovers nested `**/SKILL.md` (depth `<= 4`) and `.cursor/rules/*.mdc`; unpacks Claude Code plugin bundles safely (extracting only `skills/` and `commands/`, stripping `hooks`/`monitors`/`bin`/`workflows`); isolates GitHub clones with `GIT_CONFIG_NOSYSTEM=1` and 40-char commit pinning; strips ClawHub `install`/`postinstall`/`requires.bins` directives and forces quarantine.
-- **Layer 1 supply-chain gate & v2 lockfile**: Runs `SEC-001`–`SEC-010` static rules before admission to block path traversal, symlink escapes, unexpected `node_modules/`, Unicode bidi/hidden characters, and `curl | sh`; downgrades high-risk warnings to `quarantined` (`modelInvocable: false`); uses `skills.sh` v2-compatible folder SHA-256 hashing.
-- **PTC-first adaptation & anti-truncation chunking**: Detects `run_code` PTC mode and appends deterministic `tools.*` SDK mapping hints; splits bodies over `6,000` chars into a `<= 4,000`-char table of contents + on-demand `graft_read_section` reads to avoid DSH's `8,192`-char tool-output truncation; reads contained `references/` files while blocking `../` traversal.
-- **Monotonic tool guard & lossless cold recovery**: Enforces `disallowed-tools` via `ctx.tools.guard()` (order-independent, non-bypassable); restores session-scoped grafted state via synchronous `ctx.sessionProjections` with zero `Session.append()` writes.
-- **SHA-256 script approval & isolated fork runner**: `graft_run_script` enforces `realpath` containment under `scripts/`, triggers a `ctx.userQuestions.ask` approval card showing the script's SHA-256 and countdown on first run, scrubs `DSH_*` host env vars, and supports LEV-7 background Jobs; `graft_run_forked` runs `context: fork` skills in an isolated read-only subagent.
-- **Volatile config & native graduation**: Tracks 7-day usage telemetry and extracts script CLI flags to compile high-frequency external script skills into standalone DSH `0.4.x` `dsh.bundle` plugins, recording `graduatedBundle` back to the lockfile.
+- **Multi-source discovery & safe unpacking**: Discovers nested `**/SKILL.md` (depth `<= 4`), `.cursor/rules/*.mdc`, and standalone `.mdc` directories (named by filename) with full multiline YAML list/block-scalar parsing; unpacks Claude Code plugin bundles safely (extracting only `skills/` and `commands/`, stripping `hooks`/`monitors`/`bin`/`workflows`); isolates GitHub clones with strict ref/owner allowlists, `GIT_CONFIG_NOSYSTEM=1`, and 40-char SHA fetch; strips ClawHub `install`/`postinstall`/`requires.bins` directives and forces quarantine.
+- **Layer 1 supply-chain gate & atomic v2 lockfile**: Runs `SEC-001`–`SEC-010` static rules before admission to block path traversal, symlink escapes, unexpected `node_modules/`, Unicode bidi/hidden characters (allowing valid leading UTF-8 BOM), backslash-continued `curl \ | sh`, PowerShell `iwr/irm | iex` (including backtick continuations and `-enc`), and `base64 -d | sh`; writes lockfile and telemetry atomically via `writeFileAtomic`.
+- **EN/CJK BM25 search, PTC adaptation & anti-truncation chunking**: `graft_search` uses zero-dependency field-weighted BM25 (EN stemming + CJK bigrams); detects `run_code` PTC mode and appends `tools.*` SDK mapping hints; splits bodies over `6,000` chars by headings or 3,500-char windows, returning actionable `recoveryHint` guidance on `graft_read_section` / `graft_run_script` errors.
+- **Session-scoped tool guard, dual-layer KV-cache `.mdc` & compaction anchor**: `ctx.tools.guard()` unions global and per-session deny scopes and binds real DSH `skill` activations (with 128-session LRU); splits `.mdc` rules into static prefix (`order: 130` `alwaysApply`) and dynamic tail (`order: 260` `globs` with Windows/POSIX normalization and `**` matching), plus an `order: 265` `<active_grafted_skills>` anchor preserving active skills and unread sections across compaction.
+- **SHA-256 script approval & isolated fork runner**: `graft_run_script` enforces `realpath` containment under `scripts/`, triggers a `ctx.userQuestions.ask` approval card showing the script's SHA-256 and countdown on first run, scrubs `DSH_*` host env vars (preserving `SystemRoot`/`COMSPEC`/`PATHEXT` on Windows), and supports LEV-7 background Jobs; `graft_run_forked` runs `context: fork` skills in an isolated read-only subagent.
+- **Persistent telemetry & runnable native graduation**: Persists 7-day telemetry to `~/.dsh/skill-graft/telemetry.json`; `/graft graduate` copies `scripts/` and `SKILL.md` into an executable DSH `0.4.x` `dsh.bundle` powered by `ctx.subprocess.spawn` (non-masking by default; pass `--mask` to record `graduatedBundle`).
 
 ## How It Works
 
@@ -110,16 +115,20 @@ All tools conform to DSH `0.4.x` PTC contracts (`additionalProperties: false`, s
 
 | Surface | Name | Concurrency / Approval | Purpose |
 | --- | --- | --- | --- |
-| Slash command | `/graft add <spec>` | Writes lockfile | Audit and import skills from `local:`, `github:`, `skills.sh:`, `/.well-known/skills/`, or `clawhub:` |
+| Slash command | `/graft add <spec>` | Writes lockfile | Audit and import skills from `local:`, `github:`, `skills.sh:`, `/.well-known/skills/`, or `clawhub:` (supports quoted paths with spaces) |
 | Slash command | `/graft list` | Read-only | List grafted skills, archetypes, trust tiers, and chunking status |
+| Slash command | `/graft info <name>` | Read-only | Inspect a skill's source, chunking stats, disallowed tools, dropped fields, and 7-day telemetry |
+| Slash command | `/graft update [name]` | Writes lockfile | Re-fetch/re-audit and refresh one or all grafted skills |
+| Slash command | `/graft deactivate [name]` | In-memory | Release active session/global `disallowed-tools` guard restrictions |
 | Slash command | `/graft audit <dir>` | Read-only | Run Layer 1 static security audit and v2 SHA-256 hash on a local directory |
 | Slash command | `/graft trust <name> <tier>` | Writes lockfile | Hot-update trust tier (`quarantined` / `sandboxed` / `trusted`) and persist |
-| Slash command | `/graft remove <name>` | Writes lockfile | Remove a grafted skill entry and update the lockfile |
-| Slash command | `/graft graduate <name> <outDir>` | Writes disk | Compile a high-frequency skill into a standalone DSH `0.4.x` `dsh.bundle` |
-| Agent tool | `graft_search` | Concurrency-safe | Search grafted skills by keyword, source, or archetype (excludes `quarantined` by default) |
-| Agent tool | `graft_read_section` | Concurrency-safe | Read chunked sections by `sectionId` or contained `references/` docs by `referencePath` |
+| Slash command | `/graft remove <name>` | Writes lockfile | Remove a grafted skill entry, release its guard, and update the lockfile |
+| Slash command | `/graft gc [--dry-run]` | Writes disk | Prune unreferenced 64-hex orphan store snapshots under `~/.dsh/skill-graft/store/` while preserving referenced & non-hash dirs |
+| Slash command | `/graft graduate <name> <outDir> [--mask]` | Writes disk | Compile a high-frequency skill (with `scripts/`) into a runnable DSH `0.4.x` `dsh.bundle`; pass `--mask` to shadow the grafted entry |
+| Agent tool | `graft_search` | Concurrency-safe | Zero-dep EN/CJK BM25 field-weighted search over grafted skills (excludes `quarantined` by default) |
+| Agent tool | `graft_read_section` | Concurrency-safe | Read chunked sections by `sectionId` (cold-cache self-healing + `recoveryHint`) or contained `references/` docs |
 | Agent tool | `graft_inspect` | Concurrency-safe | Run Layer 1 static security audit and hash computation on a local directory |
-| Agent tool | `graft_run_script` | Non-concurrent · Approval | Run a SHA-256-approved `scripts/` file in a scrubbed environment (supports background Jobs) |
+| Agent tool | `graft_run_script` | Non-concurrent · Approval | Run a SHA-256-approved `scripts/` file in a scrubbed environment (background Jobs, `fiber.signal` cancel, `recoveryHint`) |
 | Agent tool | `graft_run_forked` | Concurrency-safe | Run a `context: fork` skill inside an isolated read-only DSH subagent |
 
 ### Examples
@@ -163,8 +172,10 @@ Common configuration and volatile keys (full types in [types.d.ts](types.d.ts)):
 | --- | --- | --- |
 | `dshHome` | `$DSH_HOME` or `~/.dsh` | Base directory for the content-addressed store and default lockfile |
 | `lockfilePath` | `<dshHome>/skill-graft/dsh-skills-lock.json` | Custom lockfile path; set to `null` or `false` to disable disk persistence |
+| `telemetryPath` | `<dirname(lockfilePath)>/telemetry.json` | 7-day telemetry persistence path; set to `null` or `false` for in-memory only |
 | `storeRoot` | `<dshHome>/skill-graft/store` | Content-addressed store directory (`0o700`) |
 | `autoHydrate` | `true` | Automatically hydrate grafted skills and trust tiers on startup |
+| `projectionStateSchema` | `undefined` | Optional Zod schema to register the projection with host `ctx.sessionProjections` |
 | `volatileConfig.defaultTimeoutMs` | `30000` | Default timeout (ms) for remote fetches and script approvals |
 | `volatileConfig.catalogBudgetChars` | `8000` | Character budget for the skill catalog index |
 | `volatileConfig.graduationCallThreshold7d` | `20` | 7-day invocation count threshold for graduation recommendations |
@@ -181,9 +192,9 @@ Common configuration and volatile keys (full types in [types.d.ts](types.d.ts)):
 
 | Aspect | Status |
 | --- | --- |
-| DeepSeek Harness | `^0.4.1-alpha.1` (verified on `lab` clean boot + `web` profile 5-step smoke suite: `/graft add/list`, PTC `graft_search`, `references/` chunking & traversal block, `graft_run_script` SHA-256 approval & env scrubbing, and `ctx.tools.guard` hard block) |
+| DeepSeek Harness | `^0.4.1-alpha.1` (verified `DSC-14` `DSH-ENTRY runtime` PASS, 8/8 E2E smoke, and real `web` profile PTC smoke: `/graft add/list/info/deactivate`, BM25 `graft_search`, `references/` chunking & traversal block, `recoveryHint`, `graft_run_script` SHA-256 approval & env scrubbing, and session-scoped `ctx.tools.guard` hard block) |
 | Node.js | `^24.22.3 \|\| >=26.13.1` |
-| Cordis ID | `perrylink-skill-graft` (Cordis 4.3, optional services mounted lazily) |
+| Cordis ID | `perrylink-skill-graft` (Cordis 4.3 + upstream `4.0.0-rc.17` forward-compat: dual-track `provide`, synchronous Standard Schema V1 `schema`, zero-leak `fiber.signal` cancellation) |
 | OS | Windows, macOS, Linux (pure Node ESM, zero native binaries) |
 | Models | Any (adapts automatically to default PTC `run_code` and classic tool-calling modes) |
 
@@ -214,6 +225,6 @@ DSH already provides native Skills views and approval cards, and the ecosystem a
 npm test
 ```
 
-> Automated unit and security regression tests live in `test/v01-core.test.mjs` and `test/v02-v10-full.test.mjs` (17 tests); real-host smoke fixture helper lives in `scripts/prepare-lab-smoke.mjs`.
+> Automated unit, security, and Cordis forward-compat regression tests live in `test/v01-core.test.mjs` and `test/v02-v10-full.test.mjs` (34 tests); E2E & real-host smoke helpers live in `scripts/e2e-smoke.mjs` and `scripts/prepare-lab-smoke.mjs`.
 
-Licensed under **Apache-2.0** (see [package.json](LICENSE)).
+Licensed under **Apache-2.0** (see [LICENSE](LICENSE)).

@@ -13,17 +13,100 @@ import { mkdtemp, mkdir, writeFile, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { withScopedAbort } from '../runtime.mjs'
-import { discoverNestedSkills, discoverCursorRules } from './local-agents.mjs'
+import { discoverNestedSkills, discoverCursorRules, discoverMdcFiles } from './local-agents.mjs'
 import { admitSkillToStore } from '../lockfile/store.mjs'
 
 const execFileAsync = promisify(execFile)
 
+const SAFE_GITHUB_SEGMENT = /^[A-Za-z0-9._-]+$/
+const SAFE_GIT_REF = /^[A-Za-z0-9._/-]+$/
+const HEX_SHA_RE = /^[0-9a-f]{40}$/i
+
 function sanitizeSafeRelativePath(rel) {
   const norm = String(rel ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
-  if (!norm || norm.includes('..') || path.isAbsolute(norm)) {
-    throw new Error(`Unsafe remote relative path: "${rel}"`)
+  if (!norm || norm.split('/').some((seg) => seg === '..') || path.isAbsolute(norm)) {
+    throw new Error(`Unsafe relative path: "${rel}"`)
   }
   return norm
+}
+
+function validateGitHubDescriptor(owner, repo, ref, subpath) {
+  if (!SAFE_GITHUB_SEGMENT.test(owner) || owner.startsWith('-')) {
+    throw new TypeError(`Invalid GitHub owner: "${owner}"`)
+  }
+  if (!SAFE_GITHUB_SEGMENT.test(repo) || repo.startsWith('-')) {
+    throw new TypeError(`Invalid GitHub repo: "${repo}"`)
+  }
+  if (ref && (!SAFE_GIT_REF.test(ref) || ref.startsWith('-') || ref.includes('..'))) {
+    throw new TypeError(`Invalid Git ref: "${ref}"`)
+  }
+  const safeSubpath = subpath ? sanitizeSafeRelativePath(subpath) : ''
+  return { owner, repo, ref, subpath: safeSubpath }
+}
+
+/**
+ * Build a minimal, secret-scrubbed environment for isolated git subprocesses.
+ * Preserves Windows Schannel/WinSock/temp essentials (`SystemRoot`, `WINDIR`,
+ * `COMSPEC`, `PATHEXT`, `TEMP`, `TMP`) while stripping `DSH_*`, API keys, and tokens.
+ * @param {NodeJS.ProcessEnv} [baseEnv]
+ * @param {NodeJS.Platform} [platform]
+ */
+export function buildGitEnv(baseEnv = process.env, platform = process.platform) {
+  const env = {
+    PATH: baseEnv?.PATH || baseEnv?.Path || '',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_TERMINAL_PROMPT: '0',
+  }
+  if (platform === 'win32') {
+    for (const key of ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP']) {
+      if (baseEnv?.[key]) env[key] = baseEnv[key]
+    }
+  } else if (baseEnv?.TMPDIR) {
+    env.TMPDIR = baseEnv.TMPDIR
+  }
+  return env
+}
+
+async function discoverSkillsAndMdc(rootDir, { maxDepth = 4, sourceType = 'local' } = {}) {
+  const skills = await discoverNestedSkills(rootDir, { maxDepth, sourceType })
+  const directMdcs = await discoverMdcFiles(rootDir)
+  const cursorMdcs = await discoverCursorRules(rootDir)
+  const seen = new Set()
+  const merged = []
+
+  const pushUnique = (item) => {
+    const key = path.resolve(item.skillDir, item.entryFile || 'SKILL.md').toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    merged.push(item)
+  }
+
+  for (const s of skills) pushUnique(s)
+  for (const m of [...directMdcs, ...cursorMdcs]) {
+    pushUnique({ name: m.name, skillDir: m.skillDir, entryFile: m.entryFile, sourceType: 'cursor-mdc' })
+  }
+  return merged
+}
+
+async function runGitCommand(args, { env, signal, subprocess }) {
+  if (typeof subprocess?.spawn === 'function') {
+    const exe = typeof subprocess.resolveExecutable === 'function' ? await subprocess.resolveExecutable('git', undefined, signal) : 'git'
+    const handle = subprocess.spawn({
+      argv: [exe, ...args],
+      env,
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 1048576 }, stderr: { maxBytes: 1048576 } },
+      graceMs: 5000,
+      signal,
+    })
+    const outcome = await handle.done
+    const stdout = String(handle?.collected?.stdout?.readFrom?.(0)?.text ?? outcome?.stdout ?? '')
+    const stderr = String(handle?.collected?.stderr?.readFrom?.(0)?.text ?? outcome?.stderr ?? '')
+    const code = Number(outcome?.exitCode ?? (outcome?.signal ? 128 : 0))
+    if (code !== 0) throw new Error(`git ${args[0]} failed (exit ${code}): ${stderr.trim() || stdout.trim()}`)
+    return { stdout, stderr }
+  }
+  return execFileAsync('git', args, { env, signal })
 }
 
 /**
@@ -67,14 +150,15 @@ export function parseSourceSpecifier(rawSpec) {
   if (parts.length < 2) {
     throw new TypeError(`Invalid GitHub specifier "${spec}": expected owner/repo[/subpath][@ref]`)
   }
-  const [owner, repo, ...subParts] = parts
+  const [rawOwner, rawRepo, ...subParts] = parts
+  const validated = validateGitHubDescriptor(rawOwner, rawRepo, ref, subParts.join('/'))
   return {
     sourceType: 'github',
-    owner,
-    repo,
-    subpath: subParts.join('/'),
-    ref,
-    repoUrl: `https://github.com/${owner}/${repo}.git`,
+    owner: validated.owner,
+    repo: validated.repo,
+    subpath: validated.subpath,
+    ref: validated.ref,
+    repoUrl: `https://github.com/${validated.owner}/${validated.repo}.git`,
     raw: spec,
   }
 }
@@ -96,28 +180,30 @@ export async function importFromGitHub(rawSpec, opts = {}) {
   const cloneDir = path.join(stagingRoot, 'repo')
 
   try {
-    const env = {
-      PATH: process.env.PATH || '',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: os.devNull,
-      GIT_TERMINAL_PROMPT: '0',
-    }
+    const env = buildGitEnv()
 
     await withScopedAbort(opts.signal, opts.timeoutMs ?? 60000, async (signal) => {
-      const args = ['clone', '--depth', '1']
-      if (parsed.ref && parsed.ref !== 'HEAD') {
-        args.push('--branch', parsed.ref)
+      if (parsed.ref && HEX_SHA_RE.test(parsed.ref)) {
+        await mkdir(cloneDir, { recursive: true })
+        await runGitCommand(['-C', cloneDir, 'init', '-q'], { env, signal, subprocess: opts.subprocess })
+        await runGitCommand(['-C', cloneDir, 'fetch', '--depth', '1', '--', parsed.repoUrl, parsed.ref], { env, signal, subprocess: opts.subprocess })
+        await runGitCommand(['-C', cloneDir, 'checkout', '-q', 'FETCH_HEAD'], { env, signal, subprocess: opts.subprocess })
+      } else {
+        const args = ['clone', '--depth', '1']
+        if (parsed.ref && parsed.ref !== 'HEAD') {
+          args.push('--branch', parsed.ref)
+        }
+        args.push('--', parsed.repoUrl, cloneDir)
+        await runGitCommand(args, { env, signal, subprocess: opts.subprocess })
       }
-      args.push(parsed.repoUrl, cloneDir)
-      await execFileAsync('git', args, { env, signal })
     })
 
-    const { stdout: shaOut } = await execFileAsync('git', ['-C', cloneDir, 'rev-parse', 'HEAD'], { env })
+    const { stdout: shaOut } = await runGitCommand(['-C', cloneDir, 'rev-parse', 'HEAD'], { env, signal: opts.signal, subprocess: opts.subprocess })
     const commit = shaOut.trim()
 
-    const searchRoot = parsed.subpath ? path.join(cloneDir, parsed.subpath) : cloneDir
+    const searchRoot = parsed.subpath ? path.join(cloneDir, ...parsed.subpath.split('/')) : cloneDir
     const effectiveSourceType = opts.sourceTypeOverride || 'github'
-    let discovered = await discoverNestedSkills(searchRoot, { maxDepth: 4, sourceType: effectiveSourceType })
+    let discovered = await discoverSkillsAndMdc(searchRoot, { maxDepth: 4, sourceType: effectiveSourceType })
     if (opts.skillFilter) {
       const needle = String(opts.skillFilter).toLowerCase()
       discovered = discovered.filter(
@@ -333,11 +419,7 @@ export async function importFromSource(rawSpec, opts = {}) {
     throw new Error(`Local source must be a directory: "${target}"`)
   }
 
-  let discovered = await discoverNestedSkills(target, { maxDepth: 4, sourceType: 'local' })
-  if (discovered.length === 0) {
-    const mdcs = await discoverCursorRules(target)
-    discovered = mdcs.map((m) => ({ name: m.name, skillDir: m.skillDir, entryFile: m.entryFile, sourceType: 'cursor-mdc' }))
-  }
+  const discovered = await discoverSkillsAndMdc(target, { maxDepth: 4, sourceType: 'local' })
 
   const admitted = []
   const blocked = []

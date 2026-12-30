@@ -5,7 +5,7 @@
  * audit gate before admission, lockfile auto-hydration, and atomic dsh-skills-lock.json persistence.
  */
 
-import { mkdir, copyFile, rm, access, readFile } from 'node:fs/promises'
+import { mkdir, copyFile, rm, access, readFile, readdir, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { collectSkillFiles, computeSkillFolderHash, readLockfile, writeLockfile } from './hasher.mjs'
@@ -80,9 +80,11 @@ export async function admitSkillToStore(opts) {
   const entryFile = opts.entryFile || 'SKILL.md'
   const entryAbs = path.join(targetDir, entryFile)
   const rawMd = (await pathExists(entryAbs)) ? await readFile(entryAbs, 'utf8') : ''
+  const isMdc = entryFile.toLowerCase().endsWith('.mdc')
+  const fallbackName = isMdc ? path.basename(entryFile).replace(/\.mdc$/i, '') : path.basename(opts.sourceDir)
   const parsed = parseSkillDocument(rawMd, {
-    fallbackName: path.basename(opts.sourceDir),
-    isMdc: entryFile.toLowerCase().endsWith('.mdc'),
+    fallbackName,
+    isMdc,
   })
 
   const { files: storedFiles } = await collectSkillFiles(targetDir)
@@ -191,4 +193,101 @@ export async function removeSkillFromLock(skillName, lockfilePath, options = {})
     }
   }
   return { ok: true, removed: skillName, computedHash: existing.computedHash }
+}
+
+const SHA256_DIR_RE = /^[0-9a-f]{64}$/i
+
+async function computeDirBytes(dir) {
+  let total = 0
+  let items
+  try {
+    items = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const item of items) {
+    const full = path.join(dir, item.name)
+    if (item.isDirectory()) {
+      total += await computeDirBytes(full)
+    } else if (item.isFile()) {
+      try {
+        const st = await stat(full)
+        total += st.size
+      } catch {
+        // Ignore transient stat failures
+      }
+    }
+  }
+  return total
+}
+
+/**
+ * Garbage-collect unreferenced 64-char SHA-256 snapshot directories under `storeRoot`.
+ * Preserves every hash referenced by `lockfilePath` OR in-memory `activeEntries`,
+ * and ignores any non-hash directory so user files are never touched.
+ *
+ * @param {{
+ *   storeRoot?: string,
+ *   lockfilePath?: string | null | false,
+ *   dshHome?: string,
+ *   activeEntries?: Array<Record<string, any>>,
+ *   dryRun?: boolean,
+ * }} [options]
+ */
+export async function gcOrphanStoreDirs(options = {}) {
+  const storeRoot = options.storeRoot || resolveDefaultStoreRoot(options.dshHome)
+  const dryRun = Boolean(options.dryRun)
+  if (!(await pathExists(storeRoot))) {
+    return { ok: true, dryRun, storeRoot, keptCount: 0, removedCount: 0, removedHashes: [], freedBytes: 0 }
+  }
+
+  const referenced = new Set()
+  const trackSkillDir = (skillDir, hash) => {
+    if (typeof hash === 'string' && SHA256_DIR_RE.test(hash)) referenced.add(hash.toLowerCase())
+    if (typeof skillDir === 'string' && skillDir) {
+      const rel = path.relative(storeRoot, skillDir)
+      const top = rel.split(/[\\/]/)[0]
+      if (top && SHA256_DIR_RE.test(top)) referenced.add(top.toLowerCase())
+    }
+  }
+
+  if (options.lockfilePath) {
+    const lock = await readLockfile(options.lockfilePath)
+    for (const rec of Object.values(lock.skills ?? {})) {
+      if (rec && typeof rec === 'object') trackSkillDir(rec.skillDir, rec.computedHash)
+    }
+  }
+  for (const entry of options.activeEntries ?? []) {
+    if (entry && typeof entry === 'object') trackSkillDir(entry.skillDir, entry.computedHash)
+  }
+
+  const dirEntries = await readdir(storeRoot, { withFileTypes: true })
+  let keptCount = 0
+  const removedHashes = []
+  let freedBytes = 0
+
+  for (const ent of dirEntries) {
+    if (!ent.isDirectory() || !SHA256_DIR_RE.test(ent.name)) continue
+    const hashKey = ent.name.toLowerCase()
+    if (referenced.has(hashKey)) {
+      keptCount++
+      continue
+    }
+    const absDir = path.join(storeRoot, ent.name)
+    freedBytes += await computeDirBytes(absDir)
+    removedHashes.push(ent.name)
+    if (!dryRun) {
+      await rm(absDir, { recursive: true, force: true })
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun,
+    storeRoot,
+    keptCount,
+    removedCount: removedHashes.length,
+    removedHashes,
+    freedBytes,
+  }
 }

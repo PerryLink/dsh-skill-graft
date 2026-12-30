@@ -92,6 +92,33 @@ export async function discoverCursorRules(projectDir) {
 }
 
 /**
+ * Discover `.mdc` rule files placed directly in a directory (for `local:<dir>` imports).
+ * @param {string} dir
+ */
+export async function discoverMdcFiles(dir) {
+  const found = []
+  if (!(await exists(dir))) return found
+
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return found
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.mdc')) continue
+    found.push({
+      name: entry.name.replace(/\.mdc$/i, ''),
+      skillDir: dir,
+      entryFile: entry.name,
+      sourceType: 'cursor-mdc',
+      relPath: entry.name,
+    })
+  }
+  return found
+}
+
+/**
  * Unpack a Claude Code plugin bundle directory safely:
  * extracts portable `skills/` and `commands/` while explicitly reporting
  * excluded host-locked surfaces (`hooks/`, `monitors/`, `bin/`, `workflows/`, `lspServers/`).

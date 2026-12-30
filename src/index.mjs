@@ -10,34 +10,49 @@ import {
   isFiberLive,
   registerSafeEffect,
   withOptionalService,
+  provideServiceCompat,
+  isAbortCancellation,
+  toErrorMessage,
   createDualModeTool,
   ok,
   err,
+  combineAbortSignals,
 } from './runtime.mjs'
-import { createVolatileConfig } from './config.mjs'
-import { computeSkillFolderHash, readLockfile, writeLockfile } from './lockfile/hasher.mjs'
+import { createVolatileConfig, graftConfigSchema } from './config.mjs'
+import { computeSkillFolderHash, readLockfile, writeLockfile, writeFileAtomic } from './lockfile/hasher.mjs'
 import {
   resolveDefaultHomeLockfile,
   admitSkillToStore,
   loadEntriesFromLockfile,
   updateLockfileEntry,
   removeSkillFromLock,
+  gcOrphanStoreDirs,
 } from './lockfile/store.mjs'
 import { auditSkillDirectory } from './security/rules.mjs'
 import { createGraftSkillProvider } from './provider/skill-provider.mjs'
 import {
   selectPassiveRulesForFiles,
   formatPassiveRulesContext,
+  formatActiveSkillsAnchor,
+  normalizePathForGlob,
   registerPassiveRuleHook,
 } from './provider/passive-rules.mjs'
-import { createSkillToolGuard, createGraftSessionProjection, mapDisallowedToolsToDsh } from './guard/tool-guard.mjs'
+import {
+  GLOBAL_GUARD_SCOPE,
+  extractSessionKey,
+  createSkillToolGuard,
+  createGraftSessionProjection,
+  mapDisallowedToolsToDsh,
+} from './guard/tool-guard.mjs'
+import { rankSkillsBm25 } from './search/bm25.mjs'
 import { runGraftedScript } from './runner/script-runner.mjs'
 import { runForkedGraftSkill } from './fork/fork-runner.mjs'
 import { createSkillTelemetry, graduateSkillToNativeBundle } from './graduate/graduator.mjs'
-import { handleGraftCommand } from './commands.mjs'
+import { handleGraftCommand, tokenizeCommandArgs } from './commands.mjs'
 import { discoverNestedSkills, discoverCursorRules, inspectClaudePluginBundle, scanLocalAgentRoots } from './importers/local-agents.mjs'
 import {
   parseSourceSpecifier,
+  buildGitEnv,
   importFromGitHub,
   importFromSkillsSh,
   importFromClawHub,
@@ -45,8 +60,10 @@ import {
 } from './importers/remote.mjs'
 
 export const name = 'perrylink-skill-graft'
-// Cordis 4.3 requires a string array; all optional host services mount lazily via ctx.inject([name], ...).
+// Cordis 4.3 & 4.0-rc.17+ (#501/#503/#508): static disjoint inject/provide + Standard Schema V1 `schema`.
 export const inject = []
+export const provide = ['perrylinkSkillGraft']
+export const schema = graftConfigSchema
 
 /**
  * Read the host working directory without touching an uninjected Cordis service proxy.
@@ -101,19 +118,18 @@ export function buildGraftTools(service, ctx) {
     isConcurrencySafe: () => true,
     render: (_args, res) => [{ type: 'text', text: `Found ${res.count} grafted skill(s).` }],
     async execute(input) {
-      const q = String(input?.query ?? '').trim().toLowerCase()
+      const q = String(input?.query ?? '').trim()
       const includeQ = Boolean(input?.includeQuarantined)
       const all = await service.list()
-      const items = all
-        .filter((s) => includeQ || s.metadata.trustTier !== 'quarantined')
-        .filter((s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
-        .map((s) => ({
-          name: s.name,
-          description: s.description,
-          archetype: s.metadata.archetype,
-          trustTier: s.metadata.trustTier,
-          chunked: s.metadata.chunked,
-        }))
+      const eligible = all.filter((s) => includeQ || s.metadata.trustTier !== 'quarantined')
+      const ranked = rankSkillsBm25(eligible, q)
+      const items = ranked.map(({ item: s }) => ({
+        name: s.name,
+        description: s.description,
+        archetype: s.metadata.archetype,
+        trustTier: s.metadata.trustTier,
+        chunked: s.metadata.chunked,
+      }))
       return { ok: true, count: items.length, items }
     },
   })
@@ -142,35 +158,54 @@ export function buildGraftTools(service, ctx) {
         title: { type: 'string' },
         chars: { type: 'integer' },
         content: { type: 'string' },
+        recoveryHint: { type: 'string' },
       },
     },
     isConcurrencySafe: () => true,
     render: (_args, res) => [
       {
         type: 'text',
-        text: res.ok ? `Section ${res.sectionId}: ${res.title} (${res.chars} chars)` : 'Section or reference not found',
+        text: res.ok
+          ? `Section ${res.sectionId}: ${res.title} (${res.chars} chars)`
+          : `Section or reference not found${res.recoveryHint ? ` (${res.recoveryHint})` : ''}`,
       },
     ],
-    async execute(input) {
-      service.recordUsage(input.name, 'invoke')
+    async execute(input, execCtx) {
+      const requestedName = String(input.name ?? input.skill ?? '').trim()
+      service.recordUsage(requestedName, 'invoke')
       if (typeof input.referencePath === 'string' && input.referencePath.trim()) {
-        const refRes = await service.readReference(input.name, input.referencePath.trim())
+        const refRes = await service.readReference(requestedName, input.referencePath.trim())
         if (!refRes.ok) {
-          return { ok: false, name: input.name, sectionId: input.referencePath, title: '', chars: 0, content: '' }
+          const recoveryHint =
+            refRes.code === 'REFERENCE_PATH_ESCAPE'
+              ? 'Path must stay inside references/ without ../ traversal.'
+              : refRes.code === 'SKILL_NOT_FOUND'
+                ? 'Skill not registered; call graft_search to list available grafted skills.'
+                : 'Reference file not found under references/.'
+          return { ok: false, name: requestedName, sectionId: input.referencePath, title: '', chars: 0, content: '', recoveryHint }
         }
         return refRes
       }
       if (typeof input.sectionId === 'string' && input.sectionId.trim()) {
-        const hit = service.readSection(input.name, input.sectionId.trim())
-        if (hit) return { ok: true, ...hit }
+        const hit = await service.readSection(requestedName, input.sectionId.trim())
+        if (hit) {
+          service.recordSectionRead?.(execCtx, requestedName, hit.sectionId)
+          return { ok: true, ...hit }
+        }
       }
+      const available = service.getSectionIdsSync?.(requestedName) ?? []
+      const recoveryHint =
+        available.length > 0
+          ? `Available sectionIds: ${available.join(', ')}`
+          : 'Skill not found or not chunked; call graft_search to verify the skill name.'
       return {
         ok: false,
-        name: input.name,
+        name: requestedName,
         sectionId: String(input.sectionId ?? input.referencePath ?? ''),
         title: '',
         chars: 0,
         content: '',
+        recoveryHint,
       }
     },
   })
@@ -251,6 +286,7 @@ export function buildGraftTools(service, ctx) {
         stdout: { type: 'string' },
         stderr: { type: 'string' },
         exitCode: { type: 'integer' },
+        recoveryHint: { type: 'string' },
       },
     },
     isConcurrencySafe: () => false,
@@ -262,22 +298,39 @@ export function buildGraftTools(service, ctx) {
             ? `Script started in background job ${res.jobId}`
             : res.ok
               ? `Script OK (exit ${res.exitCode})`
-              : `Script failed (${res.code}): ${String(res.stderr ?? '').slice(0, 120)}`,
+              : `Script failed (${res.code}): ${String(res.stderr ?? '').slice(0, 120)}${res.recoveryHint ? ` | Hint: ${res.recoveryHint}` : ''}`,
       },
     ],
     async execute(input, execCtx) {
       const entry = service.getEntry(input.skill)
       if (!entry) {
-        return { ok: false, code: 'NOT_FOUND', stdout: '', stderr: `Skill "${input.skill}" not registered.`, exitCode: -1 }
+        return {
+          ok: false,
+          code: 'NOT_FOUND',
+          stdout: '',
+          stderr: `Skill "${input.skill}" not registered.`,
+          exitCode: -1,
+          recoveryHint: 'Call graft_search to list available grafted skills.',
+        }
       }
       service.recordUsage(input.skill, 'script')
-      return await runGraftedScript(ctx, entry, input, {
+      const res = await runGraftedScript(ctx, entry, input, {
         agent: execCtx?.agent,
         signal: execCtx?.signal,
         async onApprove(canonicalRel, fileSha256) {
           await service.recordScriptApproval(input.skill, canonicalRel, fileSha256)
         },
       })
+      if (!res.ok && !res.recoveryHint) {
+        if (res.code === 'QUARANTINED_BLOCKED') {
+          res.recoveryHint = `Ask the user to promote the skill via /graft trust ${input.skill} sandboxed.`
+        } else if (res.code === 'SCRIPT_PATH_ESCAPE') {
+          res.recoveryHint = 'Pass a relative script path contained inside scripts/ (without ../).'
+        } else if (res.code === 'APPROVAL_DENIED' || res.code === 'ASK_TIMED_OUT') {
+          res.recoveryHint = 'Execution requires explicit user approval; do not retry without user confirmation.'
+        }
+      }
+      return res
     },
   })
 
@@ -329,12 +382,15 @@ export function buildGraftTools(service, ctx) {
 /**
  * Cordis 4.3 / DSH 0.4.1-alpha.1 plugin entry point.
  * @param {any} ctx
- * @param {{ entries?: any[], lockfilePath?: string | null | false, storeRoot?: string, dshHome?: string, autoHydrate?: boolean, volatileConfig?: Record<string, unknown> }} [config]
+ * @param {{ entries?: any[], lockfilePath?: string | null | false, telemetryPath?: string | null | false, storeRoot?: string, dshHome?: string, autoHydrate?: boolean, projectionStateSchema?: unknown, volatileConfig?: Record<string, unknown> }} [config]
  */
 export function apply(ctx, config = {}) {
   const vConfig = createVolatileConfig(config.volatileConfig)
-  const telemetry = createSkillTelemetry()
-  const activeDenyMap = new Map()
+  const sessionDenyMaps = new Map()
+  const sessionTouchedFiles = new WeakMap()
+  const sessionActiveSkills = new WeakMap()
+  const MAX_TRACKED_FILES_PER_SESSION = 64
+  const MAX_TRACKED_SESSIONS = 128
   let entries = Array.isArray(config.entries) ? [...config.entries] : []
   const effectiveLockfilePath =
     config.lockfilePath === null || config.lockfilePath === false
@@ -344,6 +400,145 @@ export function apply(ctx, config = {}) {
         : Array.isArray(config.entries) && !config.dshHome
           ? null
           : resolveDefaultHomeLockfile(config.dshHome)
+  const effectiveTelemetryPath =
+    config.telemetryPath === null || config.telemetryPath === false
+      ? null
+      : typeof config.telemetryPath === 'string' && config.telemetryPath.trim()
+        ? config.telemetryPath.trim()
+        : effectiveLockfilePath
+          ? path.join(path.dirname(effectiveLockfilePath), 'telemetry.json')
+          : null
+  const telemetry = createSkillTelemetry({ persistencePath: effectiveTelemetryPath })
+
+  const resolveProjectDir = () =>
+    typeof config.projectDir === 'string' && config.projectDir.trim()
+      ? config.projectDir.trim()
+      : (getWorkingDirectory(ctx) ?? process.cwd())
+
+  function getOrCreateScopeDenyMap(scopeKey = GLOBAL_GUARD_SCOPE) {
+    const key = scopeKey || GLOBAL_GUARD_SCOPE
+    let scopeMap = sessionDenyMaps.get(key)
+    if (scopeMap) {
+      if (key !== GLOBAL_GUARD_SCOPE) {
+        sessionDenyMaps.delete(key)
+        sessionDenyMaps.set(key, scopeMap)
+      }
+      return scopeMap
+    }
+    scopeMap = new Map()
+    sessionDenyMaps.set(key, scopeMap)
+    if (key !== GLOBAL_GUARD_SCOPE) {
+      for (const existingKey of sessionDenyMaps.keys()) {
+        if (sessionDenyMaps.size <= MAX_TRACKED_SESSIONS + 1) break
+        if (existingKey !== GLOBAL_GUARD_SCOPE) sessionDenyMaps.delete(existingKey)
+      }
+    }
+    return scopeMap
+  }
+
+  function resolveDenyMapForExecution(execOrSessionKey) {
+    const sessionKey =
+      typeof execOrSessionKey === 'string'
+        ? execOrSessionKey
+        : extractSessionKey(execOrSessionKey)
+    const globalMap = sessionDenyMaps.get(GLOBAL_GUARD_SCOPE)
+    const sessionMap = sessionKey ? sessionDenyMaps.get(sessionKey) : null
+    if (!sessionMap || sessionMap.size === 0) return globalMap ?? new Map()
+    if (!globalMap || globalMap.size === 0) return sessionMap
+    const merged = new Map(globalMap)
+    for (const [skillName, toolsList] of sessionMap.entries()) {
+      merged.set(skillName, toolsList)
+    }
+    return merged
+  }
+
+  function trackActiveSkillInSession(session, skillName, readSectionId = null) {
+    if (!session || typeof session !== 'object' || !skillName) return
+    let activeMap = sessionActiveSkills.get(session)
+    if (!activeMap) {
+      activeMap = new Map()
+      sessionActiveSkills.set(session, activeMap)
+    }
+    let rec = activeMap.get(skillName)
+    if (!rec) {
+      rec = { readSections: new Set() }
+      activeMap.set(skillName, rec)
+    }
+    if (readSectionId) rec.readSections.add(readSectionId)
+  }
+
+  function observeToolExecution(exec) {
+    const session = exec?.agent?.session ?? exec?.session
+    const args = exec?.arguments ?? exec?.input ?? exec?.params
+    const toolName = String(exec?.name ?? exec?.toolName ?? '').toLowerCase()
+    const sessionKey = extractSessionKey(exec)
+
+    if (toolName === 'skill' && typeof args?.name === 'string' && args.name.trim()) {
+      const targetName = args.name.trim()
+      const foreignDisallowed = provider.getDisallowedTools(targetName)
+      if (foreignDisallowed.length > 0 && sessionKey) {
+        const mapped = mapDisallowedToolsToDsh(foreignDisallowed)
+        if (mapped.length > 0) getOrCreateScopeDenyMap(sessionKey).set(targetName, mapped)
+      }
+      if (session && typeof session === 'object' && effectiveEntries().some((e) => e.name === targetName)) {
+        trackActiveSkillInSession(session, targetName)
+      }
+    }
+
+    if (toolName === 'graft_read_section' && typeof args?.name === 'string' && typeof args?.sectionId === 'string') {
+      trackActiveSkillInSession(session, args.name.trim(), args.sectionId.trim())
+    }
+
+    if (!session || typeof session !== 'object' || !args || typeof args !== 'object') return
+    const candidates = []
+    for (const field of ['path', 'file_path', 'filePath', 'target', 'target_file', 'filename']) {
+      if (typeof args[field] === 'string' && args[field].trim()) {
+        candidates.push(args[field].trim())
+      }
+    }
+    if (Array.isArray(args.paths)) {
+      for (const p of args.paths) {
+        if (typeof p === 'string' && p.trim()) candidates.push(p.trim())
+      }
+    }
+    if (candidates.length === 0) return
+    const projectDir = resolveProjectDir()
+    let set = sessionTouchedFiles.get(session)
+    if (!set) {
+      set = new Set()
+      sessionTouchedFiles.set(session, set)
+    }
+    for (const rawPath of candidates) {
+      const filePath = normalizePathForGlob(rawPath, projectDir)
+      if (!filePath) continue
+      set.delete(filePath)
+      set.add(filePath)
+      if (set.size > MAX_TRACKED_FILES_PER_SESSION) {
+        const oldest = set.values().next().value
+        set.delete(oldest)
+      }
+    }
+  }
+
+  function getActiveSkillsForSession(assemble) {
+    const session = assemble?.agent?.session ?? assemble?.session
+    if (!session || typeof session !== 'object') return []
+    const activeMap = sessionActiveSkills.get(session)
+    if (!activeMap || activeMap.size === 0) return []
+    const sessionKey = extractSessionKey(assemble)
+    const denyMap = resolveDenyMapForExecution(sessionKey)
+    const result = []
+    for (const [skillName, state] of activeMap.entries()) {
+      const allSections = provider.getSectionIdsSync(skillName)
+      const unreadSections = allSections.filter((id) => !state.readSections.has(id))
+      result.push({
+        name: skillName,
+        disallowedTools: denyMap.get(skillName) ?? [],
+        unreadSections,
+      })
+    }
+    return result
+  }
 
   function effectiveEntries() {
     const cfg = vConfig.get()
@@ -356,18 +551,24 @@ export function apply(ctx, config = {}) {
       }))
   }
 
-  function syncDenyForSkillRecord(record) {
+  function syncDenyForSkillRecord(record, scopeKey = GLOBAL_GUARD_SCOPE) {
     const foreignTools = record?.metadata?.disallowedTools ?? []
     const mapped = mapDisallowedToolsToDsh(foreignTools)
-    if (mapped.length === 0) activeDenyMap.delete(record.name)
-    else activeDenyMap.set(record.name, mapped)
+    const scopeMap = getOrCreateScopeDenyMap(scopeKey)
+    if (mapped.length === 0) scopeMap.delete(record.name)
+    else scopeMap.set(record.name, mapped)
   }
 
   const provider = createGraftSkillProvider({
     ctx,
     getEntries: effectiveEntries,
-    onActivate(record) {
-      syncDenyForSkillRecord(record)
+    onActivate(record, options) {
+      const scopeKey = extractSessionKey(options) ?? GLOBAL_GUARD_SCOPE
+      syncDenyForSkillRecord(record, scopeKey)
+      const session = options?.agent?.session ?? options?.session
+      if (session && typeof session === 'object') {
+        trackActiveSkillInSession(session, record.name)
+      }
     },
     getReservedNames: () => {
       const reserved = new Set()
@@ -388,7 +589,7 @@ export function apply(ctx, config = {}) {
       }
       return reserved
     },
-    projectDir: () => getWorkingDirectory(ctx) ?? process.cwd(),
+    projectDir: () => resolveProjectDir(),
   })
 
   const service = {
@@ -402,6 +603,11 @@ export function apply(ctx, config = {}) {
     getEntry: (skillName) => effectiveEntries().find((e) => e.name === skillName) ?? null,
     readSection: (skillName, sectionId) => provider.readSection(skillName, sectionId),
     readReference: (skillName, refPath) => provider.readReference(skillName, refPath),
+    getSectionIdsSync: (skillName) => provider.getSectionIdsSync(skillName),
+    recordSectionRead: (execCtx, skillName, sectionId) => {
+      const session = execCtx?.agent?.session ?? execCtx?.session
+      if (session && typeof session === 'object') trackActiveSkillInSession(session, skillName, sectionId)
+    },
     getDiagnostics: () => provider.getDiagnostics(),
     auditDirectory: (dir, opts) => auditSkillDirectory(dir, opts),
     recordUsage: (skillName, kind) => telemetry.record(skillName, kind),
@@ -420,13 +626,21 @@ export function apply(ctx, config = {}) {
       return ok({ hydrated: loaded.length, total: entries.length })
     },
     async add(rawSpec, opts = {}) {
-      const res = await importFromSource(rawSpec, {
-        storeRoot: config.storeRoot,
-        lockfilePath: effectiveLockfilePath ?? undefined,
-        dshHome: config.dshHome,
-        signal: ctx?.fiber?.signal,
-        ...opts,
-      })
+      const subprocess = typeof ctx?.get === 'function' ? ctx.get('subprocess') : ctx?.subprocess
+      const combined = combineAbortSignals([ctx?.fiber?.signal, opts.signal])
+      let res
+      try {
+        res = await importFromSource(rawSpec, {
+          storeRoot: config.storeRoot,
+          lockfilePath: effectiveLockfilePath ?? undefined,
+          dshHome: config.dshHome,
+          subprocess,
+          ...opts,
+          signal: combined.signal,
+        })
+      } finally {
+        combined.dispose()
+      }
       if (res.ok && Array.isArray(res.admitted)) {
         for (const item of res.admitted) {
           const rec = item.record
@@ -471,21 +685,95 @@ export function apply(ctx, config = {}) {
         await updateLockfileEntry(effectiveLockfilePath, skillName, { approvedScripts: target.approvedScripts })
       }
     },
-    setActiveSkillDenyList(skillName, foreignTools) {
+    setActiveSkillDenyList(skillName, foreignTools, sessionKey = GLOBAL_GUARD_SCOPE) {
       const mapped = mapDisallowedToolsToDsh(foreignTools)
-      if (mapped.length === 0) activeDenyMap.delete(skillName)
-      else activeDenyMap.set(skillName, mapped)
+      const scopeMap = getOrCreateScopeDenyMap(sessionKey)
+      if (mapped.length === 0) scopeMap.delete(skillName)
+      else scopeMap.set(skillName, mapped)
     },
-    async syncSessionGuardFromProjection(projectionState) {
-      activeDenyMap.clear()
+    deactivateGuard(skillName, sessionKey) {
+      let count = 0
+      if (sessionKey) {
+        const scopeMap = sessionDenyMaps.get(sessionKey)
+        if (!scopeMap) return 0
+        if (skillName) {
+          if (scopeMap.delete(skillName)) count++
+        } else {
+          count = scopeMap.size
+          scopeMap.clear()
+        }
+        if (scopeMap.size === 0) sessionDenyMaps.delete(sessionKey)
+        return count
+      }
+      for (const [key, scopeMap] of sessionDenyMaps.entries()) {
+        if (skillName) {
+          if (scopeMap.delete(skillName)) count++
+          if (scopeMap.size === 0) sessionDenyMaps.delete(key)
+        } else {
+          count += scopeMap.size
+          sessionDenyMaps.delete(key)
+        }
+      }
+      return count
+    },
+    deactivate(skillName, sessionKey) {
+      return service.deactivateGuard(skillName, sessionKey)
+    },
+    async syncSessionGuardFromProjection(projectionState, sessionKey = GLOBAL_GUARD_SCOPE) {
+      const scopeMap = getOrCreateScopeDenyMap(sessionKey)
+      scopeMap.clear()
       const activeNames = Array.isArray(projectionState?.activeSkills) ? projectionState.activeSkills : []
       if (activeNames.length === 0) return
       const all = await provider.list()
       const byName = new Map(all.map((s) => [s.name, s]))
       for (const skillName of activeNames) {
         const rec = byName.get(skillName)
-        if (rec) syncDenyForSkillRecord(rec)
+        if (rec) syncDenyForSkillRecord(rec, sessionKey)
       }
+    },
+    async info(skillName) {
+      const entry = effectiveEntries().find((e) => e.name === skillName)
+      if (!entry) return err('NOT_FOUND', `Skill "${skillName}" not registered`)
+      const catalog = await provider.list()
+      const rec = catalog.find((s) => s.name === skillName)
+      const diagnostics = provider.getDiagnostics()
+      const diag = diagnostics?.[skillName]
+        ? { skill: skillName, ...diagnostics[skillName] }
+        : null
+      return ok({
+        name: entry.name,
+        source: entry.source ?? '',
+        sourceType: entry.sourceType ?? 'local',
+        skillDir: entry.skillDir,
+        trustTier: rec?.metadata?.trustTier ?? entry.trustTier,
+        archetype: rec?.metadata?.archetype ?? entry.archetype ?? 'general',
+        chunked: Boolean(rec?.metadata?.chunked),
+        totalChars: Number(rec?.metadata?.totalChars ?? 0),
+        disallowedTools: rec?.metadata?.disallowedTools ?? [],
+        approvedScripts: entry.approvedScripts ?? {},
+        droppedFields: rec?.metadata?.droppedFields ?? [],
+        telemetry: telemetry.statsFor(skillName),
+        diagnostic: diag,
+      })
+    },
+    async update(skillName) {
+      const targets = skillName ? entries.filter((e) => e.name === skillName) : [...entries]
+      if (targets.length === 0) {
+        return err('NOT_FOUND', skillName ? `Skill "${skillName}" not registered` : 'No grafted skills registered')
+      }
+      const updated = []
+      const failed = []
+      for (const entry of targets) {
+        const spec = entry.source || (entry.skillDir ? `local:${entry.skillDir}` : '')
+        if (!spec) {
+          failed.push(entry.name)
+          continue
+        }
+        const res = await service.add(spec)
+        if (res.ok) updated.push(entry.name)
+        else failed.push(entry.name)
+      }
+      return ok({ updated, failed })
     },
     registerEntry(entry) {
       entries = [...entries.filter((e) => e.name !== entry.name), entry]
@@ -495,7 +783,7 @@ export function apply(ctx, config = {}) {
     async removeEntry(skillName, options = {}) {
       const prevLen = entries.length
       entries = entries.filter((e) => e.name !== skillName)
-      activeDenyMap.delete(skillName)
+      service.deactivateGuard(skillName)
       if (effectiveLockfilePath) {
         await removeSkillFromLock(skillName, effectiveLockfilePath, options)
       }
@@ -503,17 +791,28 @@ export function apply(ctx, config = {}) {
       provider.scheduleInvalidate()
       return ok({ removed: skillName })
     },
-    async graduate(skillName, outputDir) {
+    async gc(opts = {}) {
+      return gcOrphanStoreDirs({
+        storeRoot: config.storeRoot,
+        lockfilePath: effectiveLockfilePath,
+        dshHome: config.dshHome,
+        activeEntries: entries,
+        dryRun: Boolean(opts?.dryRun),
+      })
+    },
+    async graduate(skillName, outputDir, opts = {}) {
       const entry = effectiveEntries().find((e) => e.name === skillName)
       if (!entry) return err('NOT_FOUND', `Skill "${skillName}" not registered`)
+      const maskGrafted = Boolean(opts?.maskGrafted)
       const res = await graduateSkillToNativeBundle({
         skillName,
         skillDir: entry.skillDir,
         outputDir,
         lockfilePath: effectiveLockfilePath ?? undefined,
+        maskGrafted,
       })
       const rawEntry = entries.find((e) => e.name === skillName)
-      if (rawEntry) rawEntry.graduatedBundle = res.packageName
+      if (rawEntry && res.masked) rawEntry.graduatedBundle = res.packageName
       provider.scheduleInvalidate()
       return res
     },
@@ -525,7 +824,8 @@ export function apply(ctx, config = {}) {
     },
   }
 
-  // Core lifecycle & volatile config subscription
+  // Core lifecycle, volatile config subscription, and Cordis service publication.
+  // LIFO teardown withdraws `ctx.provide` first so consumer cleanups still see live internals.
   registerSafeEffect(
     ctx,
     () => {
@@ -542,8 +842,27 @@ export function apply(ctx, config = {}) {
           })
       }
 
+      if (effectiveTelemetryPath) {
+        Promise.resolve()
+          .then(async () => {
+            if (!isFiberLive(ctx)) return
+            await telemetry.load()
+          })
+          .catch(() => {
+            // Isolate telemetry load errors
+          })
+      }
+
+      const disposeProvide = provideServiceCompat(ctx, 'perrylinkSkillGraft', service)
+
       return () => {
+        try {
+          if (typeof disposeProvide === 'function') disposeProvide()
+        } catch {
+          // Isolate provide teardown errors
+        }
         unsub()
+        telemetry.dispose()
         provider.dispose()
       }
     },
@@ -556,14 +875,16 @@ export function apply(ctx, config = {}) {
     return skills.registerProvider((control) => provider.bindControl(control))
   })
 
-  withOptionalService(ctx, 'tools', (tools) => {
+  withOptionalService(ctx, 'tools', (tools, ctx) => {
     const disposers = []
-    const guard = createSkillToolGuard(tools, () => activeDenyMap)
+    const guard = createSkillToolGuard(tools, resolveDenyMapForExecution, {
+      onObserve: observeToolExecution,
+    })
     disposers.push(() => guard.dispose())
 
     if (typeof tools.register === 'function') {
       for (const tool of buildGraftTools(service, ctx)) {
-        const d = tools.register(tool)
+        const d = typeof ctx?.tools?.register === 'function' ? ctx.tools.register(tool) : tools.register(tool)
         if (typeof d === 'function') disposers.push(d)
       }
     }
@@ -583,11 +904,13 @@ export function apply(ctx, config = {}) {
     if (typeof commands.register !== 'function') return
     return commands.register({
       name: 'graft',
-      description: 'Manage grafted external skills (add, list, audit, trust, remove, graduate).',
+      description: 'Manage grafted external skills (add, list, info, update, deactivate, audit, trust, remove, graduate).',
       // DSH 0.4.1-alpha.1: an argued slash line is only admitted when the
       // command declares an input hint; otherwise the client treats
       // `/graft add ...` as a plain model message.
-      input: { hint: '<add <spec> | list | audit <dir> | trust <name> <tier> | remove <name> | graduate <name> <outDir>>' },
+      input: {
+        hint: '<add <spec> | list | info <name> | update [name] | deactivate [name] | audit <dir> | trust <name> <tier> | remove <name> | graduate <name> <outDir> [--mask]>',
+      },
       handler: async (invocation) => {
         try {
           const rawArgs =
@@ -604,14 +927,31 @@ export function apply(ctx, config = {}) {
     })
   })
 
-  withOptionalService(ctx, 'systemPrompt', (systemPrompt) => {
-    return registerPassiveRuleHook(systemPrompt, () => provider.getPassiveRulesSync())
+  withOptionalService(ctx, 'systemPrompt', (systemPrompt, ctx) => {
+    const promptAdapter = {
+      context(spec) {
+        return typeof ctx?.systemPrompt?.context === 'function'
+          ? ctx.systemPrompt.context(spec)
+          : systemPrompt.context(spec)
+      },
+    }
+    return registerPassiveRuleHook(promptAdapter, () => provider.getPassiveRulesSync(), {
+      getProjectDir: () => resolveProjectDir(),
+      getActiveSkillsForSession,
+      getSessionTouchedFiles(assemble) {
+        const session = assemble?.agent?.session ?? assemble?.session
+        if (!session || typeof session !== 'object') return []
+        const set = sessionTouchedFiles.get(session)
+        return set ? [...set] : []
+      },
+    })
   })
 
   withOptionalService(ctx, 'sessionProjections', (sessionProjections) => {
     if (typeof sessionProjections.register !== 'function') return
+    if (!config.projectionStateSchema) return
     try {
-      const proj = createGraftSessionProjection()
+      const proj = createGraftSessionProjection({ stateSchema: config.projectionStateSchema })
       if (proj.stateSchema) {
         return sessionProjections.register(proj)
       }
@@ -624,27 +964,41 @@ export function apply(ctx, config = {}) {
 }
 
 export {
+  provideServiceCompat,
+  combineAbortSignals,
+  isAbortCancellation,
+  toErrorMessage,
+  graftConfigSchema,
   computeSkillFolderHash,
   readLockfile,
   writeLockfile,
+  writeFileAtomic,
   resolveDefaultHomeLockfile,
   admitSkillToStore,
   loadEntriesFromLockfile,
   updateLockfileEntry,
   removeSkillFromLock,
+  gcOrphanStoreDirs,
+  buildGitEnv,
   auditSkillDirectory,
   createGraftSkillProvider,
   selectPassiveRulesForFiles,
   formatPassiveRulesContext,
+  formatActiveSkillsAnchor,
+  normalizePathForGlob,
   registerPassiveRuleHook,
+  GLOBAL_GUARD_SCOPE,
+  extractSessionKey,
   createSkillToolGuard,
   createGraftSessionProjection,
   mapDisallowedToolsToDsh,
+  rankSkillsBm25,
   runGraftedScript,
   runForkedGraftSkill,
   createSkillTelemetry,
   graduateSkillToNativeBundle,
   handleGraftCommand,
+  tokenizeCommandArgs,
   discoverNestedSkills,
   discoverCursorRules,
   inspectClaudePluginBundle,

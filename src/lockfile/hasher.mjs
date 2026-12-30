@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { lstat, readdir, readFile, realpath, mkdir, writeFile } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, mkdir, writeFile, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
 const SKIP_ENTRIES = new Set(['.git', '__pycache__', '__pypackages__', 'metadata.json'])
@@ -135,9 +135,44 @@ export async function readLockfile(lockfilePath) {
   return { version: 2, skills: {} }
 }
 
+const fileWriteQueues = new Map()
+
+/**
+ * Atomically write UTF-8 text to `targetPath` via a sibling temp file + rename,
+ * serialized per path to prevent concurrent write races or partial JSON corruption.
+ *
+ * @param {string} targetPath
+ * @param {string} payload
+ * @param {number} [mode]
+ */
+export async function writeFileAtomic(targetPath, payload, mode = 0o600) {
+  const resolved = path.resolve(targetPath)
+  const prev = fileWriteQueues.get(resolved) ?? Promise.resolve()
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const dir = path.dirname(resolved)
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      const tmpPath = `${resolved}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`
+      try {
+        await writeFile(tmpPath, payload, { encoding: 'utf8', mode })
+        await rename(tmpPath, resolved)
+      } catch (e) {
+        await unlink(tmpPath).catch(() => {})
+        throw e
+      }
+    })
+  fileWriteQueues.set(resolved, next)
+  try {
+    await next
+  } finally {
+    if (fileWriteQueues.get(resolved) === next) {
+      fileWriteQueues.delete(resolved)
+    }
+  }
+}
+
 export async function writeLockfile(lockfilePath, lockData) {
-  const dir = path.dirname(lockfilePath)
-  await mkdir(dir, { recursive: true, mode: 0o700 })
   const payload = `${JSON.stringify({ version: 2, skills: lockData.skills ?? {} }, null, 2)}\n`
-  await writeFile(lockfilePath, payload, { encoding: 'utf8', mode: 0o600 })
+  await writeFileAtomic(lockfilePath, payload, 0o600)
 }

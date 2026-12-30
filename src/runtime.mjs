@@ -62,7 +62,88 @@ export function withOptionalService(ctx, serviceName, fn) {
 }
 
 /**
- * Combine parent AbortSignal with a bounded timeout and clean up listeners without leaks.
+ * Safely convert any thrown value (including Cordis 4.0-rc.17 #496 raw non-Error
+ * fiber rejections) into a readable string without assuming `err instanceof Error`.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function toErrorMessage(value) {
+  if (value instanceof Error) return value.message || value.name
+  if (typeof value === 'string') return value
+  if (value && typeof value === 'object' && 'message' in value && typeof value.message === 'string') {
+    return value.message
+  }
+  try {
+    return String(value)
+  } catch {
+    return 'Unknown error'
+  }
+}
+
+/**
+ * Detect whether an error was caused by an upstream AbortSignal (such as Cordis
+ * #499 synchronous `fiber.signal` cancellation on plugin unload/HMR).
+ * @param {unknown} error
+ * @param {AbortSignal | undefined} parentSignal
+ * @returns {boolean}
+ */
+export function isAbortCancellation(error, parentSignal) {
+  if (!parentSignal?.aborted) return false
+  if (error === parentSignal.reason) return true
+  if (error && typeof error === 'object' && (error.name === 'AbortError' || error.code === 'ABORT_ERR')) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Dual-track service publication compatible with both:
+ * - DSH 0.4.x (`@deepseek-ai/cordis@4.3`): imperative `ctx.provide(name, serviceValue)`
+ * - Upstream Cordis `4.0.0-rc.17+` (#503/#506): fiber-scoped static `provide` ownership where
+ *   `ctx.provide(names, callback)` expects a function and rejects plain objects with TypeError.
+ *
+ * Returns a LIFO disposer function to withdraw the service before tearing down internals.
+ *
+ * @param {any} ctx
+ * @param {string} serviceName
+ * @param {Record<string, unknown>} serviceValue
+ * @returns {() => void}
+ */
+export function provideServiceCompat(ctx, serviceName, serviceValue) {
+  if (!ctx || !isFiberLive(ctx)) return () => {}
+
+  if (typeof ctx.provide === 'function') {
+    try {
+      const disposer = ctx.provide(serviceName, serviceValue)
+      if (typeof disposer === 'function') return disposer
+      if (disposer && typeof disposer.dispose === 'function') {
+        return () => disposer.dispose()
+      }
+      return () => {}
+    } catch (e) {
+      // Upstream Cordis 4.0-rc.17+ (#503): `ctx.provide(names, callback)` throws TypeError
+      // when given a service instance object; fall through to fiber-owned slot assignment.
+      if (!(e instanceof TypeError)) throw e
+    }
+  }
+
+  if (typeof ctx.set === 'function') {
+    ctx.set(serviceName, serviceValue)
+    return () => {
+      try {
+        ctx.set(serviceName, undefined)
+      } catch {
+        // Ignore teardown errors on disposed contexts
+      }
+    }
+  }
+
+  return () => {}
+}
+
+/**
+ * Combine parent AbortSignal (e.g. Cordis #499 `ctx.fiber.signal`) with a bounded timeout
+ * and fail fast when the parent signal is already aborted.
  * @template T
  * @param {AbortSignal | undefined} parentSignal
  * @param {number} timeoutMs
@@ -70,9 +151,75 @@ export function withOptionalService(ctx, serviceName, fn) {
  * @returns {Promise<T>}
  */
 export async function withScopedAbort(parentSignal, timeoutMs, fn) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs)
-  const combined = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal
-  return await fn(combined)
+  if (parentSignal?.aborted) {
+    throw parentSignal.reason ?? Object.assign(new Error('Operation cancelled by aborted signal'), { name: 'AbortError' })
+  }
+  const controller = new AbortController()
+  const onParentAbort = () => {
+    controller.abort(
+      parentSignal?.reason ?? Object.assign(new Error('Operation cancelled by aborted signal'), { name: 'AbortError' }),
+    )
+  }
+  if (parentSignal) {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  }
+  const timer = setTimeout(() => {
+    controller.abort(Object.assign(new Error(`Operation timed out after ${timeoutMs}ms`), { name: 'TimeoutError' }))
+  }, timeoutMs)
+  if (typeof timer?.unref === 'function') timer.unref()
+  try {
+    return await fn(controller.signal)
+  } finally {
+    clearTimeout(timer)
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort)
+    }
+  }
+}
+
+/**
+ * Fuse several parent AbortSignals with a bounded AbortController so long-lived
+ * Cordis fiber signals never retain listeners after a scoped operation ends.
+ * Call `dispose()` in a finally block when the derived signal is no longer needed.
+ * @param {Array<AbortSignal | undefined | null>} signals
+ * @returns {{ signal: AbortSignal | undefined, dispose: () => void }}
+ */
+export function combineAbortSignals(signals) {
+  const active = (Array.isArray(signals) ? signals : [signals]).filter(
+    (s) => s && typeof s.aborted === 'boolean' && typeof s.addEventListener === 'function',
+  )
+  if (active.length === 0) return { signal: undefined, dispose: () => {} }
+  if (active.length === 1) return { signal: active[0], dispose: () => {} }
+  const alreadyAborted = active.find((s) => s.aborted)
+  if (alreadyAborted) {
+    const controller = new AbortController()
+    controller.abort(alreadyAborted.reason)
+    return { signal: controller.signal, dispose: () => {} }
+  }
+  const controller = new AbortController()
+  const listeners = []
+  let disposed = false
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    for (const [source, onAbort] of listeners) {
+      try {
+        source.removeEventListener('abort', onAbort)
+      } catch {
+        // Ignore teardown errors on exotic signal implementations
+      }
+    }
+    listeners.length = 0
+  }
+  for (const source of active) {
+    const onAbort = () => {
+      controller.abort(source.reason)
+      dispose()
+    }
+    source.addEventListener('abort', onAbort, { once: true })
+    listeners.push([source, onAbort])
+  }
+  return { signal: controller.signal, dispose }
 }
 
 /**

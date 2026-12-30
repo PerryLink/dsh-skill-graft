@@ -40,25 +40,42 @@ export function mapDisallowedToolsToDsh(foreignTools) {
   return [...denied]
 }
 
+export const GLOBAL_GUARD_SCOPE = '__global__'
+
+/**
+ * Extract a stable session scope key from a DSH `tools.guard` exec object or options bag.
+ * @param {any} target
+ * @returns {string | null}
+ */
+export function extractSessionKey(target) {
+  const id = target?.agent?.session?.id ?? target?.session?.id ?? target?.sessionId
+  if (typeof id === 'string' && id.trim()) return id.trim()
+  return null
+}
+
 /**
  * Mount a DSH 0.4.1-alpha.1 monotonic `tools.guard` rule enforcing active grafted skill deny sets.
- * Per DSH 0.4.x contract, returning a non-empty string denies the call; returning `undefined` allows it.
+ * Supports both session-scoped deny maps (`(sessionKey) => Map<skillName, dshToolNames[]>`)
+ * and legacy global `() => Map<skillName, dshToolNames[]>`, plus optional non-blocking observation.
  *
  * @param {any} toolsService DSH `tools` service (or ctx containing `.tools`)
- * @param {() => Map<string, string[]>} getActiveDenyMap Map<skillName, dshToolNames[]>
+ * @param {(sessionKey?: string | null) => Map<string, string[]>} getActiveDenyMap
+ * @param {{ onObserve?: (exec: any) => void }} [options]
  */
-export function createSkillToolGuard(toolsService, getActiveDenyMap) {
+export function createSkillToolGuard(toolsService, getActiveDenyMap, options = {}) {
   const tools = typeof toolsService?.guard === 'function' ? toolsService : toolsService?.tools
 
-  function checkToolCall(toolName) {
+  function checkToolCall(toolName, sessionKey = null) {
     const target = String(toolName ?? '').toLowerCase()
-    const active = getActiveDenyMap()
-    for (const [skillName, deniedList] of active.entries()) {
-      if (deniedList.includes(target)) {
-        return {
-          allowed: false,
-          reason: `Tool "${toolName}" is blocked by active grafted skill "${skillName}" (disallowed-tools guard).`,
-          skillName,
+    const active = getActiveDenyMap(sessionKey)
+    if (active && typeof active.entries === 'function') {
+      for (const [skillName, deniedList] of active.entries()) {
+        if (deniedList.includes(target)) {
+          return {
+            allowed: false,
+            reason: `Tool "${toolName}" is blocked by active grafted skill "${skillName}" (disallowed-tools guard).`,
+            skillName,
+          }
         }
       }
     }
@@ -68,8 +85,16 @@ export function createSkillToolGuard(toolsService, getActiveDenyMap) {
   let disposeGuard = () => {}
   if (typeof tools?.guard === 'function') {
     const d = tools.guard((exec) => {
+      if (typeof options.onObserve === 'function') {
+        try {
+          options.onObserve(exec)
+        } catch {
+          // Never fail guard evaluation on side observation
+        }
+      }
       const toolName = exec?.name ?? exec?.toolName ?? ''
-      const verdict = checkToolCall(toolName)
+      const sessionKey = extractSessionKey(exec)
+      const verdict = checkToolCall(toolName, sessionKey)
       return verdict.allowed ? undefined : verdict.reason
     })
     if (typeof d === 'function') disposeGuard = d

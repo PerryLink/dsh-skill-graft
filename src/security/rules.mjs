@@ -30,8 +30,8 @@ const HARD_BLOCK_PATTERNS = [
   {
     id: 'SEC-003',
     severity: 'error',
-    re: /\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b/iu,
-    message: 'Contains pipe-to-shell remote execution command (curl/wget | sh)',
+    re: /(?:\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b|\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]{0,200}\|\s*(?:iex|Invoke-Expression)\b|\bbase64\s+(?:-d|--decode)\b[^\n|]{0,120}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b|\b(?:powershell(?:\.exe)?|pwsh)\b[^\n]{0,80}-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{16,})/iu,
+    message: 'Contains pipe-to-shell or encoded remote execution command (curl/wget | sh, iwr/irm | iex, base64 -d | sh, or powershell -enc)',
   },
   {
     id: 'SEC-004',
@@ -81,19 +81,30 @@ const QUARANTINE_WARN_PATTERNS = [
  */
 export function scanTextContent(text, fileLabel = 'SKILL.md') {
   const findings = []
-  const lines = String(text).split(/\r?\n/)
+  // Allow a single standard UTF-8 BOM at byte 0 (common in Windows editors) while still catching mid-file U+FEFF.
+  const normalized = String(text).startsWith('\uFEFF') ? String(text).slice(1) : String(text)
+  const lines = normalized.split(/\r?\n/)
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     for (const rule of HARD_BLOCK_PATTERNS) {
       if (rule.re.test(line)) {
-        findings.push({ ruleId: rule.id, severity: rule.severity, file: fileLabel, line: i + 1, message: rule.message })
+        findings.push({ rule: rule.id, ruleId: rule.id, severity: rule.severity, file: fileLabel, line: i + 1, message: rule.message })
       }
     }
     for (const rule of QUARANTINE_WARN_PATTERNS) {
       if (rule.re.test(line)) {
-        findings.push({ ruleId: rule.id, severity: rule.severity, file: fileLabel, line: i + 1, message: rule.message })
+        findings.push({ rule: rule.id, ruleId: rule.id, severity: rule.severity, file: fileLabel, line: i + 1, message: rule.message })
       }
+    }
+  }
+
+  // Catch bash backslash (`\`) and PowerShell backtick (`` ` ``) multiline pipe-to-shell commands.
+  const joined = normalized.replace(/(?:\\|`)\r?\n\s*/g, ' ')
+  if (joined !== normalized && !findings.some((f) => f.ruleId === 'SEC-003')) {
+    const sec003 = HARD_BLOCK_PATTERNS.find((r) => r.id === 'SEC-003')
+    if (sec003 && sec003.re.test(joined)) {
+      findings.push({ rule: sec003.id, ruleId: sec003.id, severity: sec003.severity, file: fileLabel, line: 0, message: sec003.message })
     }
   }
   return findings
@@ -110,6 +121,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
 
   for (const esc of symlinkEscapes) {
     findings.push({
+      rule: 'SEC-006',
       ruleId: 'SEC-006',
       severity: 'error',
       file: esc,
@@ -120,6 +132,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
 
   if (files.length > MAX_FILE_COUNT) {
     findings.push({
+      rule: 'SEC-007',
       ruleId: 'SEC-007',
       severity: 'error',
       file: '.',
@@ -130,6 +143,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
 
   if (totalBytes > MAX_SKILL_BYTES) {
     findings.push({
+      rule: 'SEC-008',
       ruleId: 'SEC-008',
       severity: 'error',
       file: '.',
@@ -142,6 +156,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
     const segments = f.relPath.split('/')
     if (segments.includes('node_modules')) {
       findings.push({
+        rule: 'SEC-009',
         ruleId: 'SEC-009',
         severity: 'error',
         file: f.relPath,
@@ -154,6 +169,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
     const ext = path.extname(f.relPath).toLowerCase()
     if (DISALLOWED_BINARY_EXTS.has(ext)) {
       findings.push({
+        rule: 'SEC-010',
         ruleId: 'SEC-010',
         severity: 'error',
         file: f.relPath,
@@ -165,6 +181,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
 
     if (f.size > MAX_FILE_BYTES) {
       findings.push({
+        rule: 'SEC-105',
         ruleId: 'SEC-105',
         severity: 'warning',
         file: f.relPath,

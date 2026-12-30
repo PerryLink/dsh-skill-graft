@@ -14,7 +14,7 @@ import { realpath, mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { computeFileSha256 } from '../lockfile/hasher.mjs'
-import { withScopedAbort } from '../runtime.mjs'
+import { withScopedAbort, isAbortCancellation, combineAbortSignals, toErrorMessage } from '../runtime.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -62,6 +62,11 @@ export function buildScrubbedEnv(isolatedHome, resolvedCredentials = {}) {
     TMPDIR: isolatedHome,
     TEMP: isolatedHome,
     TMP: isolatedHome,
+  }
+  if (process.platform === 'win32') {
+    if (process.env.SystemRoot) safe.SystemRoot = process.env.SystemRoot
+    if (process.env.COMSPEC) safe.COMSPEC = process.env.COMSPEC
+    if (process.env.PATHEXT) safe.PATHEXT = process.env.PATHEXT
   }
   for (const [k, v] of Object.entries(resolvedCredentials)) {
     if (typeof k === 'string' && typeof v === 'string' && !k.startsWith('DSH_')) {
@@ -276,9 +281,11 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
   }
 
   const subprocess = getService(ctx, 'subprocess')
+  const combined = combineAbortSignals([ctx?.fiber?.signal, options.signal])
+  const parentSignal = combined.signal
 
   try {
-    return await withScopedAbort(options.signal ?? ctx?.fiber?.signal, execTimeout, async (signal) => {
+    return await withScopedAbort(parentSignal, execTimeout, async (signal) => {
       if (typeof subprocess?.spawn === 'function') {
         const executable =
           typeof subprocess.resolveExecutable === 'function'
@@ -318,14 +325,20 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
       return { ok: true, code: 'OK', stdout: String(stdout), stderr: String(stderr), exitCode: 0 }
     })
   } catch (e) {
+    const code = isAbortCancellation(e, parentSignal)
+      ? 'CANCELLED'
+      : e?.name === 'AbortError' || e?.name === 'TimeoutError'
+        ? 'TIMED_OUT'
+        : 'EXEC_FAILED'
     return {
       ok: false,
-      code: e?.name === 'AbortError' || e?.name === 'TimeoutError' ? 'TIMED_OUT' : 'EXEC_FAILED',
+      code,
       stdout: String(e?.stdout ?? ''),
-      stderr: String(e?.stderr ?? (e instanceof Error ? e.message : String(e))),
+      stderr: String(e?.stderr ?? toErrorMessage(e)),
       exitCode: typeof e?.code === 'number' ? e.code : -1,
     }
   } finally {
+    combined.dispose()
     await rm(isolatedHome, { recursive: true, force: true })
   }
 }

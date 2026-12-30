@@ -4,6 +4,32 @@ All notable changes to `dsh-skill-graft` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-30
+
+### Added
+
+- **Cordis 4.3 & upstream `4.0.0-rc.17` (#518) forward compatibility**: Exported static disjoint `inject = []`, `provide = ['perrylinkSkillGraft']`, and zero-dependency synchronous Standard Schema V1 `schema` (`graftConfigSchema`); added dual-track `provideServiceCompat` (supporting both DSH 4.3 imperative `ctx.provide(name, service)` and upstream `rc.17+` fiber-owned slot fallback via `ctx.set`), `ctx.fiber.signal` synchronous cancellation (`CANCELLED`) across `remote.mjs`, `script-runner.mjs`, and `fork-runner.mjs`, non-`Error` rejection formatting (`toErrorMessage`), and host `Volatile<T>` config bridging.
+- **Dual-layer KV-cache `.mdc` injection & compaction-resilient skill anchor**: Split passive `.mdc` rules into a static prefix slot (`order: 130` for `alwaysApply`) and a dynamic tail slot (`order: 260` for `globs`), and added an `order: 265` `<active_grafted_skills>` slot preserving active skills, `disallowed-tools`, and unread chunked sections across context compaction.
+- **Zero-dependency BM25 `graft_search` (EN + CJK) & actionable `recoveryHint` envelopes**: Replaced substring search in `graft_search` with field-weighted BM25 (`src/search/bm25.mjs`), and added `recoveryHint` recovery guidance to `graft_read_section` and `graft_run_script` error payloads.
+- **Session-scoped `tools.guard` isolation & live `.mdc` file tracking**: `disallowed-tools` guards now merge global and per-session scopes (`extractSessionKey`), automatically bind real DSH `skill` tool activations to the active session with bounded LRU (`128` sessions), and normalize Windows/POSIX absolute file paths against `projectDir` for live `.mdc` glob matching.
+- **New slash subcommands & quote-aware CLI parsing**: Added `/graft info <name>`, `/graft update [name]`, `/graft deactivate [name]`, and `--mask` flag on `/graft graduate`; `tokenizeCommandArgs` now handles quoted Windows/POSIX paths with spaces.
+- **Runnable graduated plugins**: `/graft graduate <name> <outDir>` copies bundled `scripts/` and `SKILL.md` into the generated `dsh.bundle`, emitting an executable `src/index.mjs` using `ctx.subprocess.spawn` (with `execFile` fallback, `.ps1` support, and scrubbed env). Non-masking by default unless `--mask` is passed.
+- **Persistent 7-day telemetry & atomic file writes**: `createSkillTelemetry` and `writeLockfile` now use serialized atomic `.tmp` + `rename` writes (`writeFileAtomic`) to prevent concurrent JSON corruption.
+- **Architecture diagrams & `C-16.3` boundary documentation**: Added light and dark PerryLink-style SVG architecture diagrams (`docs/assets/dsh-skill-graft-flow-v5-light.svg` / `dark.svg`) and documented subprocess command/argument boundaries in `SECURITY.md`.
+
+### Fixed
+
+- **P0 `tools.guard` global/session bypass & stale candidate cache**: Fixed global-scope activations being skipped when tool executions carried a session ID, and included `modelInvocable`, `chunked`, and `disallowedTools` in `GraftSkillProvider` cache fingerprints.
+- **P0 `globToRegex` `**` matching bug**: Fixed double-star placeholder expansion so patterns like `src/**` match arbitrarily nested paths across Windows and POSIX separators.
+- **P1 GitHub importer hardening & `ctx.subprocess` routing**: Added strict allowlist validation on `owner`/`repo`/`ref`, `--` flag terminators, safe relative `subpath` containment, 40-char SHA `git fetch --depth 1`, and host `ctx.subprocess.spawn` routing with `execFile` fallback.
+- **YAML frontmatter arrays & multiline blocks**: Zero-dependency frontmatter parser now supports multiline indented `- item` lists (`disallowed-tools`, `globs`), inline `[a, b]` arrays, and `|` / `>` folded block scalars (`description`).
+- **Headingless long-doc chunking & cold `readSection` cache**: `chunkSkillBody` falls back to 3,500-char paragraph/window chunking for headingless documents exceeding 6,000 chars; `readSection` self-heals on cold cache misses via `await list()`.
+- **Supply-chain rule hardening (`SEC-003` & `SEC-101`)**: Leading UTF-8 BOM (`\uFEFF` at index 0) no longer causes false-positive quarantine, while mid-file `\uFEFF` still triggers `SEC-101`; `SEC-003` now blocks PowerShell `iwr`/`irm`/`Invoke-WebRequest | iex`, backtick-continued PowerShell pipes, `powershell -enc`, `base64 -d | sh`, and backslash-continued multiline `curl \ | sh`.
+- **Windows script runner environment & `C-11.5` static declaration hygiene**: `buildScrubbedEnv` preserves `SystemRoot`, `COMSPEC`, and `PATHEXT` on `win32`; added direct `ctx.tools.register(...)` / `ctx.systemPrompt.context(...)` call sites inside `withOptionalService` to satisfy `dsh-standards` `C-11.5`.
+- **Zero-dep `sessionProjections` honesty**: Only registers with `ctx.sessionProjections` when `config.projectionStateSchema` is explicitly provided by the host/caller.
+- **Direct `.mdc` directory import & runtime verification (`DSC-14`)**: Added `discoverMdcFiles` in `local-agents.mjs` / `remote.mjs` and filename-based `.mdc` naming in `store.mjs` so directories containing standalone `.mdc` rules import cleanly; verified `34/34` unit tests, `8/8` E2E smoke checks (`scripts/e2e-smoke.mjs`), `dsh-standards --scope entry --entry-claim runtime` (`DSC-14` / `DSH-ENTRY runtime` PASS), and real DSH `0.4.1-alpha.1` `web` profile PTC smoke.
+- **Mixed `SKILL.md` + `.mdc` discovery, Windows git env, and `/graft gc`**: `importFromSource` and `importFromGitHub` now discover both `SKILL.md` and `.mdc` rules in mixed repositories without skipping `.mdc`; `buildGitEnv` preserves Windows SSL/temp essentials (`SystemRoot`/`WINDIR`/`COMSPEC`/`PATHEXT`/`TEMP`/`TMP`) while scrubbing secrets; added `/graft gc [--dry-run]` (`gcOrphanStoreDirs`) to safely prune unreferenced 64-hex store snapshots; broadened `@deepseek-ai/cordis` peer range to `>=4.2.0 <5.0.0`, recorded `dsh.standards.entry.status: "runtime"`, and added `npm run test:e2e` to GitHub CI.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

@@ -1,0 +1,10 @@
+name: dsh-skill-graft
+repo: PerryLink/dsh-skill-graft
+npm: dsh-skill-graft
+description: Safely graft external Agent Skills (SKILL.md, skills.sh, ClawHub, Claude plugins, Cursor .mdc) into DSH 0.4.x with PTC adaptation, anti-truncation chunking, supply-chain security gates, and native bundle graduation.
+description_zh: 面向 DSH 0.4.x 的外部 Skill 安全嫁接运行时：支持多源安全审计入库、PTC 适配、超长防截断分片、硬权限护栏与高频原生插件毕业。
+tags:
+  - skills
+  - security
+  - ptc
+  - workflow

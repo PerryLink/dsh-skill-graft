@@ -183,14 +183,18 @@ export function createGraftSkillProvider(deps) {
 
       seenPaths.add(rec.absEntry)
       const prev = owned.get(rec.absEntry)
+      const fingerprint = `${rec.invocation.modelInvocable}:${rec.metadata.chunked}:${rec.metadata.disallowedTools.join(',')}`
       let candidate
       if (
         prev &&
         prev.effectiveName === rec.effectiveName &&
         prev.trustTier === rec.metadata.trustTier &&
-        prev.description === rec.description
+        prev.description === rec.description &&
+        prev.fingerprint === fingerprint
       ) {
         candidate = prev.candidate
+        prev.candidate.metadata = rec.metadata
+        prev.candidate.invocation = rec.invocation
         prev.record = rec
       } else {
         candidate = {
@@ -210,6 +214,7 @@ export function createGraftSkillProvider(deps) {
           effectiveName: rec.effectiveName,
           trustTier: rec.metadata.trustTier,
           description: rec.description,
+          fingerprint,
           record: rec,
         })
       }
@@ -273,13 +278,17 @@ export function createGraftSkillProvider(deps) {
       metadata: rec.metadata,
     }
     if (typeof deps.onActivate === 'function') {
-      deps.onActivate(loaded)
+      deps.onActivate(loaded, options)
     }
     return loaded
   }
 
-  function readSection(name, sectionId) {
-    const cached = sectionCache.get(name)
+  async function readSection(name, sectionId) {
+    let cached = sectionCache.get(name)
+    if (!cached) {
+      await list()
+      cached = sectionCache.get(name)
+    }
     if (!cached) return null
     const hit = cached.sections.find((s) => s.id === sectionId)
     if (!hit) return null
@@ -339,6 +348,11 @@ export function createGraftSkillProvider(deps) {
     return sectionCache.get(name)?.disallowedTools ?? []
   }
 
+  function getSectionIdsSync(name) {
+    const cached = sectionCache.get(name)
+    return cached ? cached.sections.map((s) => s.id) : []
+  }
+
   function bindControl(control) {
     invalidateFn = typeof control?.invalidate === 'function' ? control.invalidate : null
     return {
@@ -366,6 +380,7 @@ export function createGraftSkillProvider(deps) {
     readSection,
     readReference,
     getDisallowedTools,
+    getSectionIdsSync,
     scheduleInvalidate,
     getDiagnostics: () => Object.fromEntries(diagnostics.entries()),
     dispose,

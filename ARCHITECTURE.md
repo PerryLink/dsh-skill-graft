@@ -1,10 +1,10 @@
 # `dsh-skill-graft` 架构设计文档（DSH `0.4.x` 原生基线）
 
-- **文档版本**：`v1.0-baseline`（2026-12-30）
-- **目标宿主**：DeepSeek Harness（DSH）`0.4.x` 原生应用（基线 `0.4.0-rc.1` / `0.4.0-rc.2`，预留 `0.4.1-alpha.1` `FsWriteOptions` 适配；vendored `@deepseek-ai/cordis@4.3.0`；默认 `preset-ptc` 模式）
-- **包标识**：npm 裸包名 `dsh-skill-graft`（已实测 npm 404 可用）· Cordis 插件 ID `perrylink-skill-graft` · 对外服务 `ctx.skillGraft`
-- **基础微内核**：`@perrylink/dsh-core`（`D:\DSHproject\core\perrylink-dsh-core`，零外部依赖）
-- **规范对齐**：`dsh-plugin-guide`（ENTRY / FLOW / BOOST）与 `dsh-standards`（`--scope security`，`DSC-01`–`DSC-22` 0 FAIL）
+- **文档版本**：`v0.2.0`（2026-12-30）
+- **目标宿主**：DeepSeek Harness（DSH）`^0.4.1-alpha.1`（vendored `@deepseek-ai/cordis@4.3.0` + 前瞻兼容上游 `cordis@4.0.0-rc.17` `#518`；默认 `preset-ptc` 模式）
+- **包标识**：npm 裸包名 `dsh-skill-graft` · Cordis 插件 ID `perrylink-skill-graft` · 对外服务 `perrylinkSkillGraft`（静态 `provide` + 双轨 `provideServiceCompat`）
+- **运行时实现**：纯 Node ESM 零第三方运行时依赖（同步 Standard Schema V1 `schema`、`abortSignalAny=0` 零监听泄漏、`writeFileAtomic` 原子写入）
+- **规范对齐**：`dsh-plugin-guide`（ENTRY / FLOW / BOOST）与 `dsh-standards`（`--scope security` `blocking 0`、`DSC-11` 通过、`--scope entry --entry-claim runtime` `DSC-14` `DSH-ENTRY runtime` PASS）
 
 ---
 
@@ -24,7 +24,7 @@
 - **最小权限声明（`DSC-11` / `DSC-16` / `DSC-18`）**：
   - `dsh.capabilities`: `["fs:read", "fs:write", "subprocess", "network:egress", "credentials:read", "system-prompt:write", "tools:register"]`
   - `dsh.labels`: `["prompt-modification"]`
-  - **严格 append-only 注入边界**：`system-prompt:write` 与 `prompt-modification` 仅用于通过 `ctx.systemPrompt.context` 按 `globs` 命中条件追加 Cursor `.mdc` 被动项目规则，绝不覆写基础系统提示词前缀或 `AGENTS.md`，守住 KV-cache 稳定性。
+  - **严格 append-only 双层 KV-Cache 注入边界**：`system-prompt:write` 与 `prompt-modification` 仅用于通过 `ctx.systemPrompt.context`（`interpolate: false`）注册静态前缀槽（`order: 130` `alwaysApply` `.mdc`）、动态尾部槽（`order: 260` `globs` 命中 `.mdc`）与抗压缩锚点槽（`order: 265` `<active_grafted_skills>`），绝不覆写基础系统提示词前缀或 `AGENTS.md`。
   - **UI 边界**：`v0.1`–`v1.0` 不另建独立 Web 管理面板（避免与宿主原生 Skills 及 `dsh-capability-menu` 造成多入口割裂），全部交互通过 `/graft` 斜杠命令与 `ctx.userQuestions.ask()` 原生审批卡片完成；只读体检槽位列为后续按需可选项。
 
 ### 1.3 与周边生态的清晰边界
@@ -66,15 +66,16 @@ dsh-skill-graft/
 │   │   ├── classifier.ts         # 六类外部 Skill 自动分型器
 │   │   ├── ptc-adapter.ts        # 感知 PTC/原生模式，注入确定性 tools.* SDK 映射尾注
 │   │   └── section-chunker.ts    # >6,000 字符长 Skill 章节索引化，防 8,192 压缩截断
-│   ├── provider/                 # DSH SkillProvider（rank 250，单条故障隔离）+ .mdc 条件挂载
-│   ├── guard/                    # ctx.tools.guard() 硬拦截器与 ctx.sessionProjections 投影单元
-│   ├── fork/                     # 基于 ctx.agents.create() / subagent 的隔离执行通道
-│   ├── runner/                   # graft_run_script：沙盒 + 凭据擦除 + 哈希审批 + 后台 Jobs
-│   ├── graduate/                 # /graft graduate：高频 Skill 晋升为原生 dsh.bundle 脚手架
-│   ├── tools.ts                  # 模型工具注册（全部 description <= 200 字符 + output.schema）
-│   ├── commands.ts               # 斜杠命令注册（/graft add|audit|list|graduate）
-│   └── client/                   # Web UI 面板（继承宿主主题/语言，严守 Client 边界）
-└── test/                         # 单元 + 黄金样例 + 恶意样本回归 + 0.4.x 契约与共存测试
+│   ├── search/bm25.mjs           # 零依赖中英文 BM25 字段加权检索引擎（name 3x / archetype 2x / desc 1x）
+│   ├── provider/                 # DSH SkillProvider（rank 250，指纹缓存）+ 双层 KV-Cache .mdc + 抗压缩锚点
+│   ├── guard/                    # 全局+会话并集 ctx.tools.guard() 硬拦截（128 会话 LRU）与投影单元
+│   ├── fork/                     # 基于 ctx.agents.create() 的只读隔离通道（支持 fiber.signal 取消）
+│   ├── runner/                   # graft_run_script：沙盒 + 凭据擦除 + 哈希审批 + 后台 Jobs + recoveryHint
+│   ├── graduate/                 # /graft graduate：复制 scripts/ 生成可运行 dsh.bundle + 原子 7 天遥测
+│   ├── runtime.mjs               # Cordis 4.3/4.0-rc.17 双轨 provideServiceCompat、combineAbortSignals（abortSignalAny=0）
+│   └── commands.mjs              # 斜杠命令注册（/graft add|list|info|update|deactivate|audit|trust|remove|gc|graduate）
+├── scripts/e2e-smoke.mjs         # 8 步全链路真实子进程端到端冒烟验收脚本
+└── test/                         # 34 项单元、安全、效果与 Cordis 前瞻回归测试
 ```
 
 ### `@perrylink/dsh-core` 复用映射

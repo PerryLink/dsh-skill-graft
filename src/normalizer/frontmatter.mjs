@@ -61,24 +61,78 @@ export function parseSkillDocument(rawMarkdown, options = {}) {
   if (match) {
     const fmLines = match[1].split('\n')
     body = match[2] ?? ''
-    for (const line of fmLines) {
+    for (let i = 0; i < fmLines.length; i++) {
+      const line = fmLines[i]
       const trimmed = line.trim()
       if (!trimmed || trimmed.startsWith('#')) continue
-      // Skip nested YAML lines in flat extractor but record parent presence
       if (/^\s+/.test(line)) continue
       const colonIdx = trimmed.indexOf(':')
       if (colonIdx <= 0) continue
       const key = trimmed.slice(0, colonIdx).trim()
-      const val = stripQuotes(trimmed.slice(colonIdx + 1))
-      fields[key] = val
+      const rawVal = trimmed.slice(colonIdx + 1).trim()
+
+      // Support YAML block scalars (`|` / `>`) and indented `- item` lists
+      if (rawVal === '' || rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') {
+        const listItems = []
+        const scalarLines = []
+        let j = i + 1
+        while (j < fmLines.length) {
+          const next = fmLines[j]
+          if (next.trim() === '') {
+            scalarLines.push('')
+            j++
+            continue
+          }
+          if (!/^\s+/.test(next)) break
+          const itemMatch = next.match(/^\s+-\s+(.*)$/)
+          if (itemMatch && rawVal === '') {
+            listItems.push(stripQuotes(itemMatch[1]))
+          } else {
+            scalarLines.push(next.trim())
+          }
+          j++
+        }
+        i = j - 1
+        if (listItems.length > 0) {
+          fields[key] = listItems
+        } else if (scalarLines.length > 0) {
+          const joiner = rawVal.startsWith('|') ? '\n' : ' '
+          fields[key] = scalarLines.join(joiner).trim()
+        } else {
+          fields[key] = ''
+        }
+        continue
+      }
+
+      // Support inline YAML arrays like `[Bash, Write]`
+      if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+        fields[key] = rawVal
+          .slice(1, -1)
+          .split(',')
+          .map((s) => stripQuotes(s))
+          .filter(Boolean)
+        continue
+      }
+
+      fields[key] = stripQuotes(rawVal)
     }
   }
 
-  const rawName = fields.name || options.fallbackName || 'external-skill'
+  const strField = (v) => (Array.isArray(v) ? v.join(', ') : String(v ?? ''))
+  const listField = (v, splitRe = /,/) => {
+    if (!v) return []
+    if (Array.isArray(v)) return v.map((s) => String(s).trim()).filter(Boolean)
+    return String(v)
+      .split(splitRe)
+      .map((s) => stripQuotes(s))
+      .filter(Boolean)
+  }
+
+  const rawName = strField(fields.name) || options.fallbackName || 'external-skill'
   const name = toKebabCase(rawName, toKebabCase(options.fallbackName || 'external-skill'))
 
-  const whenToUse = fields.whenToUse || fields.when_to_use || fields['when-to-use'] || ''
-  let description = fields.description || ''
+  const whenToUse = strField(fields.whenToUse || fields.when_to_use || fields['when-to-use'])
+  let description = strField(fields.description)
   if (whenToUse && !description.includes(whenToUse)) {
     description = description ? `${description} (When to use: ${whenToUse})` : whenToUse
   }
@@ -102,20 +156,10 @@ export function parseSkillDocument(rawMarkdown, options = {}) {
     }
   }
 
-  const globs = fields.globs
-    ? fields.globs
-        .split(',')
-        .map((g) => g.trim())
-        .filter(Boolean)
-    : []
+  const globs = listField(fields.globs, /,/)
 
-  const contextFork = fields.context === 'fork'
-  const disallowedTools = fields['disallowed-tools']
-    ? fields['disallowed-tools']
-        .split(/[,\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : []
+  const contextFork = strField(fields.context) === 'fork'
+  const disallowedTools = listField(fields['disallowed-tools'] ?? fields.disallowedTools, /[,\s]+/)
 
   return {
     name,
@@ -132,6 +176,15 @@ export function parseSkillDocument(rawMarkdown, options = {}) {
     rawFields: fields,
     isMdc: Boolean(options.isMdc),
   }
+}
+
+/**
+ * v0.2.0 public alias for the frontmatter parser.
+ * @param {string} rawMarkdown
+ * @param {{ fallbackName?: string, isMdc?: boolean }} [options]
+ */
+export function parseSkillFrontmatter(rawMarkdown, options = {}) {
+  return parseSkillDocument(rawMarkdown, options)
 }
 
 /**

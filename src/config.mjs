@@ -18,19 +18,26 @@ export const DEFAULT_CONFIG = Object.freeze({
  * @param {Partial<typeof DEFAULT_CONFIG>} [initial]
  */
 export function createVolatileConfig(initial = {}) {
+  const hostVolatile = initial && typeof initial.get === 'function' ? initial : null
+  const seed = hostVolatile ? (hostVolatile.get() ?? {}) : (initial ?? {})
   let state = {
     ...DEFAULT_CONFIG,
-    ...initial,
-    disabledSkills: Array.isArray(initial.disabledSkills) ? [...initial.disabledSkills] : [],
-    trustOverrides: initial.trustOverrides && typeof initial.trustOverrides === 'object' ? { ...initial.trustOverrides } : {},
+    ...seed,
+    disabledSkills: Array.isArray(seed.disabledSkills) ? [...seed.disabledSkills] : [],
+    trustOverrides: seed.trustOverrides && typeof seed.trustOverrides === 'object' ? { ...seed.trustOverrides } : {},
   }
   const listeners = new Set()
 
   function get() {
+    const live = hostVolatile ? (hostVolatile.get() ?? {}) : null
+    const merged = live ? { ...state, ...live } : state
     return {
-      ...state,
-      disabledSkills: [...state.disabledSkills],
-      trustOverrides: { ...state.trustOverrides },
+      ...merged,
+      disabledSkills: Array.isArray(merged.disabledSkills) ? [...merged.disabledSkills] : [...state.disabledSkills],
+      trustOverrides:
+        merged.trustOverrides && typeof merged.trustOverrides === 'object'
+          ? { ...state.trustOverrides, ...merged.trustOverrides }
+          : { ...state.trustOverrides },
     }
   }
 
@@ -77,3 +84,54 @@ export function createVolatileConfig(initial = {}) {
 
   return { get, update, setSkillEnabled, setTrustTier, subscribe }
 }
+
+/**
+ * Zero-dependency Standard Schema V1 synchronous validator for `GraftConfig`.
+ * Aligns with Cordis 4.0-rc.17+ (#501/#482) `schema` option (replacing deprecated `Config`)
+ * and executes synchronously so Cordis skips validation inertia.
+ */
+export const graftConfigSchema = Object.freeze({
+  '~standard': Object.freeze({
+    version: 1,
+    vendor: 'dsh-skill-graft',
+    validate(input) {
+      if (input === undefined || input === null) return { value: {} }
+      if (typeof input !== 'object' || Array.isArray(input)) {
+        return { issues: [{ message: 'GraftConfig must be a plain object' }] }
+      }
+      const issues = []
+      const cfg = /** @type {Record<string, unknown>} */ (input)
+      if (cfg.entries !== undefined && !Array.isArray(cfg.entries)) {
+        issues.push({ message: 'entries must be an array', path: ['entries'] })
+      }
+      for (const key of ['lockfilePath', 'telemetryPath']) {
+        const v = cfg[key]
+        if (v !== undefined && v !== null && v !== false && typeof v !== 'string') {
+          issues.push({ message: `${key} must be a string, null, or false`, path: [key] })
+        }
+      }
+      for (const key of ['storeRoot', 'dshHome', 'projectDir']) {
+        const v = cfg[key]
+        if (v !== undefined && typeof v !== 'string') {
+          issues.push({ message: `${key} must be a string`, path: [key] })
+        }
+      }
+      if (cfg.autoHydrate !== undefined && typeof cfg.autoHydrate !== 'boolean') {
+        issues.push({ message: 'autoHydrate must be a boolean', path: ['autoHydrate'] })
+      }
+      for (const key of [
+        'defaultTimeoutMs',
+        'catalogBudgetChars',
+        'graduationCallThreshold7d',
+        'graduationScriptThreshold7d',
+      ]) {
+        const v = cfg[key]
+        if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)) {
+          issues.push({ message: `${key} must be a positive finite number`, path: [key] })
+        }
+      }
+      if (issues.length > 0) return { issues }
+      return { value: cfg }
+    },
+  }),
+})

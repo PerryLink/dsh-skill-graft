@@ -61,13 +61,24 @@ await writeFile(
   'utf8',
 )
 
-// 3. Cursor .mdc passive rule
+// 3. Cursor .mdc passive rules (static alwaysApply + dynamic globs)
+await writeFile(
+  path.join(mdcDir, 'always-global.mdc'),
+  [
+    '---',
+    'description: Global static policy (KV-cache prefix slot order 130)',
+    'alwaysApply: true',
+    '---',
+    'Always preserve deterministic formatting and explicit error handling.',
+  ].join('\n'),
+  'utf8',
+)
 await writeFile(
   path.join(mdcDir, 'ts-strict.mdc'),
   [
     '---',
-    'description: Strict TypeScript passive rule',
-    'globs: src/**/*.ts',
+    'description: Strict TypeScript passive rule (dynamic tail slot order 260)',
+    'globs: src/**',
     'alwaysApply: false',
     '---',
     'Always enable strict null checks when editing TypeScript files.',
@@ -75,26 +86,28 @@ await writeFile(
   'utf8',
 )
 
-console.log('=== dsh-skill-graft lab smoke fixtures ready ===')
+console.log('=== dsh-skill-graft v0.2.0 lab smoke fixtures ready ===')
 console.log(`Fixture root : ${fixtureRoot}`)
 console.log(`1) SOP skill : ${auditSkillDir}`)
 console.log(`2) Warn skill: ${warnSkillDir}`)
-console.log(`3) MDC rule  : ${mdcDir}`)
+console.log(`3) MDC rules : ${mdcDir}`)
 console.log('')
 console.log('Next steps:')
-console.log('1) Re-run standards check & unit tests:')
+console.log('1) Run unit tests, E2E real-process smoke, and standards check:')
 console.log('   npm.cmd test')
-console.log('   npx.cmd dsh-standards check . --scope security --host-version 0.4.1-alpha.1 --json')
-console.log('2) Launch DSH 0.4.1-alpha.1 with an interactive app profile (e.g. web, or lab + @deepseek-ai/dsh-web-app):')
+console.log('   node scripts/e2e-smoke.mjs')
+console.log('   npx.cmd dsh-standards check . --scope security --host-version 0.4.1-alpha.1')
+console.log('2) Launch DSH 0.4.1-alpha.1 with an interactive app profile (e.g. web):')
 console.log('   dsh plugin --profile web add D:\\DSHproject\\repos\\dsh-skill-graft --ignore-scripts')
 console.log('   dsh --profile web')
-console.log('   (Note: a bare lab profile only has dsh-base; add an app bundle to enter an interactive session.)')
 console.log('3) Inside the DSH session, run:')
-console.log(`   /graft add local:${auditSkillDir}`)
-console.log(`   /graft add local:${warnSkillDir}`)
+console.log(`   /graft add "local:${auditSkillDir}"`)
+console.log(`   /graft add "local:${warnSkillDir}"`)
+console.log(`   /graft add "local:${mdcDir}"`)
 console.log('   /graft list')
+console.log('   /graft info smoke-readonly-sop')
 console.log('4) Ask the model in chat:')
-console.log('   - "Call graft_search and list all grafted skills."')
-console.log('   - "Load smoke-readonly-sop, read references/checklist.md via graft_read_section, and verify ../SKILL.md is rejected."')
-console.log('   - "Run scripts/ping.mjs on smoke-readonly-sop via graft_run_script (confirm approval card appears)."')
-console.log('   - "While smoke-readonly-sop is active, try editing a file to verify ctx.tools.guard blocks Write/Edit."')
+console.log('   - "Call graft_search with query \'readonly sop verification\' and verify BM25 ranking."')
+console.log('   - "Load smoke-readonly-sop, read references/checklist.md via graft_read_section, test an invalid sectionId for recoveryHint, and verify ../SKILL.md is rejected."')
+console.log('   - "Run scripts/ping.mjs on smoke-readonly-sop via graft_run_script (confirm approval card appears and hasDshSecret is false)."')
+console.log('   - "While smoke-readonly-sop is active, try editing a file to verify session-scoped ctx.tools.guard blocks Write/Edit, then run /graft deactivate smoke-readonly-sop."')

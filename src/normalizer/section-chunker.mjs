@@ -61,16 +61,68 @@ export function splitMarkdownSections(body) {
   return sections
 }
 
+const FALLBACK_CHUNK_WINDOW_CHARS = 3500
+
+function splitByFallbackWindow(text) {
+  const paragraphs = text.split(/\n{2,}/)
+  const chunks = []
+  let current = ''
+  let idx = 0
+
+  const flush = () => {
+    const trimmed = current.trim()
+    if (!trimmed) return
+    chunks.push({
+      id: `sec-${idx + 1}`,
+      title: `Part ${idx + 1}`,
+      chars: trimmed.length,
+      content: trimmed,
+    })
+    idx++
+    current = ''
+  }
+
+  for (const para of paragraphs) {
+    if (para.length > FALLBACK_CHUNK_WINDOW_CHARS) {
+      flush()
+      for (let off = 0; off < para.length; off += FALLBACK_CHUNK_WINDOW_CHARS) {
+        current = para.slice(off, off + FALLBACK_CHUNK_WINDOW_CHARS)
+        flush()
+      }
+      continue
+    }
+    if (current.length > 0 && current.length + para.length + 2 > FALLBACK_CHUNK_WINDOW_CHARS) {
+      flush()
+    }
+    current = current ? `${current}\n\n${para}` : para
+  }
+  flush()
+  return chunks
+}
+
 /**
  * Build either the full body (when <= 6,000 chars) or a compaction-safe section index (<= 4,000 chars).
+ * Falls back to paragraph/window chunking when a long document has no `##` / `###` headings.
  * @param {string} skillName
  * @param {string} body
  */
 export function buildCompactionSafeBody(skillName, body) {
   const text = String(body ?? '')
-  const sections = splitMarkdownSections(text)
+  let sections = splitMarkdownSections(text)
 
-  if (text.length <= CHUNK_TRIGGER_CHARS || sections.length <= 1) {
+  if (text.length <= CHUNK_TRIGGER_CHARS) {
+    return {
+      chunked: false,
+      totalChars: text.length,
+      renderedBody: text,
+      sections,
+    }
+  }
+
+  if (sections.length <= 1) {
+    sections = splitByFallbackWindow(text)
+  }
+  if (sections.length <= 1) {
     return {
       chunked: false,
       totalChars: text.length,
@@ -103,4 +155,13 @@ export function buildCompactionSafeBody(skillName, body) {
     renderedBody,
     sections,
   }
+}
+
+/**
+ * v0.2.0 public alias for the section chunker.
+ * @param {string} body
+ * @param {string} skillName
+ */
+export function chunkSkillBody(body, skillName) {
+  return buildCompactionSafeBody(skillName, body)
 }

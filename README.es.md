@@ -20,7 +20,12 @@ dsh plugin --profile web add dsh-skill-graft
 
 ### Qué probar primero tras instalar
 
-> Ejecuta `/graft add local:<ruta-del-skill>` para auditar e importar un `SKILL.md` o `.mdc` local, luego `/graft list` para revisar su nivel de confianza y fragmentación, o pide al modelo llamar a `graft_search`.
+> Ejecuta `/graft add local:<ruta-del-skill>` para auditar e importar un `SKILL.md` o `.mdc` local, luego `/graft info <name>` para revisar detalles de auditoría, fragmentación y telemetría, o pide al modelo llamar a `graft_search`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dsh-skill-graft-flow-v5-dark.svg">
+  <img alt="Flujo de arquitectura de dsh-skill-graft" src="docs/assets/dsh-skill-graft-flow-v5-light.svg" width="100%">
+</picture>
 
 ## Qué es
 
@@ -75,10 +80,10 @@ Todos los plugins de PerryLink pueden explorarse en el marketplace integrado de 
 
 ## Capacidades principales
 
-- **Descubrimiento multifuente y desempaquetado seguro**: Detecta `**/SKILL.md` anidados (profundidad `<= 4`) y `.cursor/rules/*.mdc`; desempaqueta plugins de Claude Code extrayendo solo `skills/` y `commands/`; aísla clones de GitHub con `GIT_CONFIG_NOSYSTEM=1` y fijación de commit de 40 caracteres; elimina directivas `install`/`postinstall` de ClawHub y los coloca en cuarentena.
-- **Compuerta de seguridad Capa 1 y lockfile v2**: Ejecuta reglas estáticas `SEC-001`–`SEC-010` antes de la admisión para bloquear path traversal, fugas de enlaces simbólicos, `node_modules/` inesperados, caracteres Unicode bidi/ocultos y `curl | sh`; usa hash SHA-256 de carpeta compatible con `skills.sh` v2.
-- **Adaptación PTC y fragmentación antitruncamiento**: Detecta el modo `run_code` y añade mapeo determinista `tools.*`; divide documentos de más de `6,000` caracteres en un índice inicial (`<= 4,000` caracteres) más lectura bajo demanda con `graft_read_section`, evitando el recorte de `8,192` caracteres de DSH; lee `references/` bloqueando escapes `../`.
-- **Guarda monotónica y recuperación en frío**: Aplica `disallowed-tools` mediante `ctx.tools.guard()` (independiente del orden e ineludible) y reconstruye el estado de sesión con `ctx.sessionProjections` sin escrituras `Session.append()`.
+- **Descubrimiento multifuente y desempaquetado seguro**: Detecta `**/SKILL.md` anidados (profundidad `<= 4`) y `.cursor/rules/*.mdc`; desempaqueta plugins de Claude Code extrayendo solo `skills/` y `commands/`; aísla clones de GitHub con listas blancas estrictas, `GIT_CONFIG_NOSYSTEM=1` y SHA de 40 caracteres; elimina `install`/`postinstall` de ClawHub y los aísla en cuarentena.
+- **Compuerta Capa 1 y lockfile v2 atómico**: Ejecuta `SEC-001`–`SEC-010` (bloqueando path traversal, symlinks, caracteres Unicode ocultos, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc` y `base64 -d | sh`); persiste lockfile y telemetría de forma atómica con `writeFileAtomic`.
+- **Búsqueda BM25 (EN/CJK), PTC y fragmentación antitruncamiento**: `graft_search` utiliza BM25 ponderado sin dependencias; adapta el modo `run_code` con `tools.*`; fragmenta documentos de más de `6,000` caracteres y devuelve `recoveryHint` accionables en errores de `graft_read_section` / `graft_run_script`.
+- **Guarda por sesión, `.mdc` en doble capa KV-Cache y ancla anticompresión**: `ctx.tools.guard()` combina ámbitos global y por sesión; divide `.mdc` en prefijo estático (`order: 130`) y cola dinámica (`order: 260`), añade `<active_grafted_skills>` (`order: 265`) y prepara compatibilidad directa con Cordis `4.0.0-rc.17` (`provide` dual, Standard Schema V1 `schema`, cancelación `fiber.signal` sin fugas).
 - **Aprobación SHA-256 de scripts y ejecución aislada `fork`**: `graft_run_script` valida contención `realpath` dentro de `scripts/`, muestra tarjeta de aprobación con SHA-256 y cuenta atrás, limpia variables `DSH_*` y soporta trabajos en segundo plano LEV-7; `graft_run_forked` ejecuta skills `context: fork` en un subagente aislado de solo lectura.
 - **Graduación a plugin nativo**: Con telemetría de 7 días y extracción de banderas CLI, compila skills de script frecuentes en un `dsh.bundle` independiente de DSH `0.4.x`.
 
@@ -86,12 +91,15 @@ Todos los plugins de PerryLink pueden explorarse en el marketplace integrado de 
 
 | Superficie | Nombre | Concurrencia / Aprobación | Función |
 | --- | --- | --- | --- |
-| Comando `/` | `/graft add <spec>` | Escribe lockfile | Audita e importa desde `local:`, `github:`, `skills.sh:`, `/.well-known/skills/` o `clawhub:` |
+| Comando `/` | `/graft add <spec>` | Escribe lockfile | Audita e importa desde `local:`, `github:`, `skills.sh:`, `/.well-known/skills/` o `clawhub:` (soporta rutas entre comillas con espacios) |
 | Comando `/` | `/graft list` | Solo lectura | Lista skills injertados, arquetipo, nivel de confianza y fragmentación |
+| Comando `/` | `/graft info <name>` | Solo lectura | Muestra origen, fragmentación, herramientas bloqueadas, campos omitidos y telemetría de 7 días |
+| Comando `/` | `/graft update [name]` | Escribe lockfile | Vuelve a auditar y actualizar uno o todos los skills injertados |
+| Comando `/` | `/graft deactivate [name]` | En memoria | Libera las restricciones activas de `tools.guard` |
 | Comando `/` | `/graft audit <dir>` | Solo lectura | Ejecuta auditoría estática Capa 1 y calcula SHA-256 v2 en un directorio local |
 | Comando `/` | `/graft trust <name> <tier>` | Escribe lockfile | Actualiza en caliente el nivel de confianza (`quarantined` / `sandboxed` / `trusted`) |
-| Comando `/` | `/graft remove <name>` | Escribe lockfile | Elimina un skill injertado y actualiza el lockfile |
-| Comando `/` | `/graft graduate <name> <outDir>` | Escribe disco | Compila un skill frecuente en un `dsh.bundle` nativo de DSH `0.4.x` |
+| Comando `/` | `/graft remove <name>` | Escribe lockfile | Elimina un skill injertado, libera su guarda y actualiza el lockfile |
+| Comando `/` | `/graft graduate <name> <outDir> [--mask]` | Escribe disco | Compila un skill frecuente (con `scripts/`) en un `dsh.bundle` ejecutable de DSH `0.4.x`; `--mask` oculta la entrada injertada |
 | Herramienta | `graft_search` | Segura en paralelo | Busca skills injertados (excluye `quarantined` por defecto) |
 | Herramienta | `graft_read_section` | Segura en paralelo | Lee secciones por `sectionId` o archivos contenidos en `references/` |
 | Herramienta | `graft_inspect` | Segura en paralelo | Ejecuta auditoría Capa 1 y hash SHA-256 sobre un directorio local |
@@ -102,7 +110,7 @@ Todos los plugins de PerryLink pueden explorarse en el marketplace integrado de 
 
 - **Límites**: Los plugins de DSH comparten proceso con el anfitrión; `ctx.sandbox` restringe escritura en disco, no actúa como firewall de red a nivel de SO. Consulta [SECURITY.md](SECURITY.md) y [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Capacidades declaradas**: `fs:read`, `fs:write`, `subprocess`, `network:egress`, `credentials:read`, `system-prompt:write`, `tools:register` y etiqueta `prompt-modification` (usada exclusivamente para añadir reglas pasivas `.mdc` según `globs`).
-- **Compatibilidad**: DSH `^0.4.1-alpha.1` (verificado en perfiles `lab` y `web` con las 5 pruebas de humo completas), Node.js `^24.22.3 || >=26.13.1`, Windows / macOS / Linux.
+- **Compatibilidad**: DSH `^0.4.1-alpha.1` (`DSC-14` `DSH-ENTRY runtime` PASS, 31 pruebas de regresión y suite E2E `scripts/e2e-smoke.mjs`), Cordis 4.3 + compatibilidad avanzada `4.0.0-rc.17`, Node.js `^24.22.3 || >=26.13.1`, Windows / macOS / Linux.
 
 ## Desarrollo y licencia
 
@@ -110,4 +118,4 @@ Todos los plugins de PerryLink pueden explorarse en el marketplace integrado de 
 npm test
 ```
 
-Licenciado bajo **Apache-2.0** (ver [package.json](LICENSE)).
+Licenciado bajo **Apache-2.0** (ver [LICENSE](LICENSE)).
