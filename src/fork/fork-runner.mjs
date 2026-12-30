@@ -33,8 +33,9 @@ export async function runForkedGraftSkill(ctx, skill, input) {
   const timeoutMs = typeof input.timeoutMs === 'number' && input.timeoutMs > 0 ? input.timeoutMs : 60000
 
   return await withScopedAbort(ctx?.fiber?.signal, timeoutMs, async (signal) => {
-    if (typeof ctx?.agents?.create === 'function') {
-      const agent = await ctx.agents.create({
+    const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents
+    if (typeof agents?.create === 'function') {
+      const agent = await agents.create({
         label: `graft-fork:${skill.name}`,
         deniedTools,
         signal,

@@ -80,8 +80,10 @@ export function registerPassiveRuleHook(systemPrompt, getPassiveRulesSync) {
           : []
       const rules = getPassiveRulesSync()
       const matched = selectPassiveRulesForFiles(rules, touchedFiles)
-      const rendered = formatPassiveRulesContext(matched)
-      return rendered || undefined
+      // DSH 0.4.1-alpha.1 PromptContext.text must return a string. Empty text
+      // contributes nothing; returning undefined crashes prompt interpolation
+      // (text.indexOf on undefined) on every model turn.
+      return formatPassiveRulesContext(matched)
     },
   })
 

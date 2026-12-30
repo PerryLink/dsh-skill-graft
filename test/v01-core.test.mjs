@@ -184,9 +184,15 @@ test('apply(ctx) registers GraftSkillProvider (rank 250), disambiguates collisio
         },
       },
       effect(setup) {
-        this._cleanup = setup()
-        return this._cleanup
+        const cleanup = setup()
+        const disposer = typeof cleanup === 'function' ? cleanup : () => {}
+        this._cleanups.push(disposer)
+        this._cleanup = () => {
+          for (const dispose of this._cleanups) dispose()
+        }
+        return disposer
       },
+      _cleanups: [],
     }
 
     const service = apply(mockCtx, {

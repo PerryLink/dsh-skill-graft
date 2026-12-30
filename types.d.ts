@@ -18,7 +18,7 @@ export interface GraftSkillEntry {
 
 export interface GraftConfig {
   entries?: GraftSkillEntry[]
-  lockfilePath?: string
+  lockfilePath?: string | null | false
   storeRoot?: string
   dshHome?: string
   autoHydrate?: boolean
@@ -29,6 +29,7 @@ export function apply(ctx: unknown, config?: GraftConfig): Record<string, unknow
 export function buildGraftTools(service: Record<string, unknown>, ctx?: unknown): Array<Record<string, unknown>>
 export function computeSkillFolderHash(rootDir: string): Promise<{ computedHash: string; fileCount: number; totalBytes: number }>
 export function auditSkillDirectory(rootDir: string, options?: { sourceType?: string }): Promise<Record<string, unknown>>
+export function resolveDefaultHomeLockfile(dshHome?: string): string
 export function admitSkillToStore(opts: Record<string, unknown>): Promise<Record<string, unknown>>
 export function loadEntriesFromLockfile(lockfilePath: string): Promise<GraftSkillEntry[]>
 export function importFromSkillsSh(rawSpec: string, opts?: Record<string, unknown>): Promise<Record<string, unknown>>

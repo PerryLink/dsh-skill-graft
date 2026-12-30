@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "DSH 0.4.x native runtime to safely graft external Agent Skills (SKILL.md, skills.sh, ClawHub, Claude/Cursor) with PTC adaptation, section chunking, supply-chain security gates, and native plugin graduation.",
   "license": "Apache-2.0",
+  "author": "PerryLink",
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./types.d.ts",
@@ -16,8 +17,11 @@
     "cordis.patch.yml",
     "types.d.ts",
     "README.md",
+    "README.*.md",
     "ARCHITECTURE.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "keywords": [
     "dsh-plugin",
@@ -74,5 +78,13 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
+  },
+  "homepage": "https://github.com/PerryLink/dsh-skill-graft#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PerryLink/dsh-skill-graft.git"
+  },
+  "bugs": {
+    "url": "https://github.com/PerryLink/dsh-skill-graft/issues"
   }
 }

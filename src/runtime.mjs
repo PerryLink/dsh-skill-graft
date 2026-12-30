@@ -82,8 +82,11 @@ export async function withScopedAbort(parentSignal, timeoutMs, fn) {
  */
 export function isPtcMode(ctx) {
   if (!ctx) return false
-  if (ctx.ptcRuntime || ctx.ptc) return true
-  const tools = typeof ctx.get === 'function' ? ctx.get('tools') : ctx.tools
+  // Never touch a provided Cordis service property without an inject declaration;
+  // read optional services through ctx.get(), which is legal on every scope.
+  const read = (name) => (typeof ctx.get === 'function' ? ctx.get(name) : ctx[name])
+  if (read('ptcRuntime') || read('ptc')) return true
+  const tools = read('tools')
   if (typeof tools?.get === 'function') {
     return Boolean(tools.get('run_code'))
   }

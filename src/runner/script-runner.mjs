@@ -41,6 +41,13 @@ function getService(ctx, serviceName) {
   return ctx[serviceName]
 }
 
+function getWorkingDirectory(ctx) {
+  const wd = getService(ctx, 'workingDirectory')
+  if (typeof wd === 'string') return wd
+  if (typeof wd?.defaultDirectory === 'string') return wd.defaultDirectory
+  return undefined
+}
+
 /**
  * Build a scrubbed minimal environment allowlist — strips all host secrets & DSH_* tokens.
  * @param {string} isolatedHome
@@ -232,7 +239,7 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
   const cmd = process.platform === 'win32' ? interp.winCmd : interp.cmd
   const args = [...(interp.prefixArgs ?? []), resolved.absPath, ...(Array.isArray(input.args) ? input.args.map(String) : [])]
   const execTimeout = typeof input.timeoutMs === 'number' && input.timeoutMs > 0 ? input.timeoutMs : 30000
-  const cwd = typeof ctx?.workingDirectory === 'string' ? ctx.workingDirectory : isolatedHome
+  const cwd = getWorkingDirectory(ctx) ?? isolatedHome
 
   // LEV-7: Delegate long-running script to DSH background Jobs when requested and supported
   const jobs = getService(ctx, 'jobs')

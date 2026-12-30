@@ -17,6 +17,11 @@ export function resolveDefaultStoreRoot(dshHome) {
   return path.join(base, 'skill-graft', 'store')
 }
 
+export function resolveDefaultHomeLockfile(dshHome) {
+  const base = dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  return path.join(base, 'skill-graft', 'dsh-skills-lock.json')
+}
+
 export function resolveDefaultLockfile(projectDir) {
   return path.join(projectDir || process.cwd(), 'dsh-skills-lock.json')
 }

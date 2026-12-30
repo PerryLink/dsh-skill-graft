@@ -369,7 +369,9 @@ test('startup hydration, /graft command handler, passive .mdc systemPrompt.conte
     const svc = apply(mockCtx, { lockfilePath: lockPath, storeRoot, autoHydrate: false })
 
     // 1. Registered DSH 0.4.1-alpha.1 command handler returns { kind, text }
-    const cmdAdd = await registeredCommand.handler({ args: `add local:${srcSkill}` })
+    assert.equal(typeof registeredCommand.input?.hint, 'string')
+    assert.ok(registeredCommand.input.hint.length > 0)
+    const cmdAdd = await registeredCommand.handler({ rawInput: ` add local:${srcSkill}` })
     assert.equal(cmdAdd.kind, 'success')
     assert.match(cmdAdd.text, /readonly-audit/)
 
@@ -387,7 +389,7 @@ test('startup hydration, /graft command handler, passive .mdc systemPrompt.conte
     const ctxText = registeredContextSpec.text({ touchedFiles: ['src/app/main.ts'] })
     assert.match(ctxText, /Use strict TS\./)
     const emptyText = registeredContextSpec.text({ touchedFiles: ['README.md'] })
-    assert.equal(emptyText, undefined)
+    assert.equal(emptyText, '')
 
     // 3. Loading readonly-audit auto-activates ctx.tools.guard returning reason string
     await svc.get('readonly-audit')
@@ -403,7 +405,7 @@ test('startup hydration, /graft command handler, passive .mdc systemPrompt.conte
     assert.equal(refEscape.ok, false)
 
     // 5. Trust update persists to lockfile and cold-restart auto-hydrates
-    const cmdTrust = await registeredCommand.handler({ args: 'trust readonly-audit trusted' })
+    const cmdTrust = await registeredCommand.handler({ rawInput: ' trust readonly-audit trusted' })
     assert.equal(cmdTrust.kind, 'success')
     const savedLock = await readLockfile(lockPath)
     assert.equal(savedLock.skills['readonly-audit'].trustTier, 'trusted')
@@ -464,5 +466,55 @@ test('passive .mdc router, isolated fork runner, graduation engine, and /graft c
     assert.match(trustMsg, /sandboxed/)
     const listMsg = await handleGraftCommand(svc, 'list')
     assert.match(listMsg, /csv-tool \[sandboxed\]/)
+  })
+})
+
+test('zero-config apply defaults lockfile under dshHome and auto-hydrates on cold restart without polluting cwd', async () => {
+  await withTempDir(async (tmp) => {
+    const fakeHome = path.join(tmp, 'fake-dsh-home')
+    const fakeWorkspace = path.join(tmp, 'user-repo')
+    const srcSkill = path.join(tmp, 'zero-cfg-skill')
+    await mkdir(fakeWorkspace, { recursive: true })
+    await mkdir(srcSkill, { recursive: true })
+    await writeFile(
+      path.join(srcSkill, 'SKILL.md'),
+      '---\nname: zero-cfg-skill\ndescription: Zero-config persistence smoke skill\n---\nAlways verify outputs.\n',
+    )
+
+    const makeMockCtx = () => ({
+      fiber: { isLive: true },
+      get(key) {
+        if (key === 'workingDirectory') return { defaultDirectory: fakeWorkspace }
+        return undefined
+      },
+      inject() {
+        return () => {}
+      },
+      effect(setup) {
+        return setup()
+      },
+    })
+
+    const svc1 = apply(makeMockCtx(), { dshHome: fakeHome })
+    const expectedLock = path.join(fakeHome, 'skill-graft', 'dsh-skills-lock.json')
+    assert.equal(svc1.lockfilePath, expectedLock)
+
+    const addRes = await svc1.add(`local:${srcSkill}`)
+    assert.equal(addRes.ok, true)
+    await svc1.setTrustTier('zero-cfg-skill', 'trusted')
+
+    await access(expectedLock)
+    await assert.rejects(() => access(path.join(fakeWorkspace, 'dsh-skills-lock.json')))
+
+    const svc2 = apply(makeMockCtx(), { dshHome: fakeHome })
+    let hydratedList = []
+    for (let i = 0; i < 20; i++) {
+      hydratedList = await svc2.list()
+      if (hydratedList.length > 0) break
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    assert.equal(hydratedList.length, 1)
+    assert.equal(hydratedList[0].name, 'zero-cfg-skill')
+    assert.equal(hydratedList[0].metadata.trustTier, 'trusted')
   })
 })

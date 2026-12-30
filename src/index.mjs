@@ -17,6 +17,7 @@ import {
 import { createVolatileConfig } from './config.mjs'
 import { computeSkillFolderHash, readLockfile, writeLockfile } from './lockfile/hasher.mjs'
 import {
+  resolveDefaultHomeLockfile,
   admitSkillToStore,
   loadEntriesFromLockfile,
   updateLockfileEntry,
@@ -46,6 +47,20 @@ import {
 export const name = 'perrylink-skill-graft'
 // Cordis 4.3 requires a string array; all optional host services mount lazily via ctx.inject([name], ...).
 export const inject = []
+
+/**
+ * Read the host working directory without touching an uninjected Cordis service proxy.
+ * Host 0.4.1-alpha.1 exposes `workingDirectory` as a service object whose
+ * `defaultDirectory` is the deployment fallback string.
+ * @param {any} ctx
+ * @returns {string | undefined}
+ */
+function getWorkingDirectory(ctx) {
+  const wd = typeof ctx?.get === 'function' ? ctx.get('workingDirectory') : ctx?.workingDirectory
+  if (typeof wd === 'string') return wd
+  if (typeof wd?.defaultDirectory === 'string') return wd.defaultDirectory
+  return undefined
+}
 
 export function buildGraftTools(service, ctx) {
   const graftSearch = createDualModeTool({
@@ -314,13 +329,21 @@ export function buildGraftTools(service, ctx) {
 /**
  * Cordis 4.3 / DSH 0.4.1-alpha.1 plugin entry point.
  * @param {any} ctx
- * @param {{ entries?: any[], lockfilePath?: string, storeRoot?: string, dshHome?: string, autoHydrate?: boolean, volatileConfig?: Record<string, unknown> }} [config]
+ * @param {{ entries?: any[], lockfilePath?: string | null | false, storeRoot?: string, dshHome?: string, autoHydrate?: boolean, volatileConfig?: Record<string, unknown> }} [config]
  */
 export function apply(ctx, config = {}) {
   const vConfig = createVolatileConfig(config.volatileConfig)
   const telemetry = createSkillTelemetry()
   const activeDenyMap = new Map()
   let entries = Array.isArray(config.entries) ? [...config.entries] : []
+  const effectiveLockfilePath =
+    config.lockfilePath === null || config.lockfilePath === false
+      ? null
+      : typeof config.lockfilePath === 'string' && config.lockfilePath.trim()
+        ? config.lockfilePath.trim()
+        : Array.isArray(config.entries) && !config.dshHome
+          ? null
+          : resolveDefaultHomeLockfile(config.dshHome)
 
   function effectiveEntries() {
     const cfg = vConfig.get()
@@ -365,12 +388,13 @@ export function apply(ctx, config = {}) {
       }
       return reserved
     },
-    projectDir: () => (typeof ctx?.workingDirectory === 'string' ? ctx.workingDirectory : process.cwd()),
+    projectDir: () => getWorkingDirectory(ctx) ?? process.cwd(),
   })
 
   const service = {
     config: vConfig,
     telemetry,
+    lockfilePath: effectiveLockfilePath,
     list: (opts) => provider.list(opts),
     listPassiveRules: () => provider.listPassiveRules(),
     getPassiveRulesSync: () => provider.getPassiveRulesSync(),
@@ -381,7 +405,7 @@ export function apply(ctx, config = {}) {
     getDiagnostics: () => provider.getDiagnostics(),
     auditDirectory: (dir, opts) => auditSkillDirectory(dir, opts),
     recordUsage: (skillName, kind) => telemetry.record(skillName, kind),
-    async hydrateFromLock(lockfilePath = config.lockfilePath) {
+    async hydrateFromLock(lockfilePath = effectiveLockfilePath) {
       if (!lockfilePath) return ok({ hydrated: 0 })
       const loaded = await loadEntriesFromLockfile(lockfilePath)
       const byName = new Map(entries.map((e) => [e.name, e]))
@@ -398,9 +422,8 @@ export function apply(ctx, config = {}) {
     async add(rawSpec, opts = {}) {
       const res = await importFromSource(rawSpec, {
         storeRoot: config.storeRoot,
-        lockfilePath: config.lockfilePath,
+        lockfilePath: effectiveLockfilePath ?? undefined,
         dshHome: config.dshHome,
-        projectDir: typeof ctx?.workingDirectory === 'string' ? ctx.workingDirectory : undefined,
         signal: ctx?.fiber?.signal,
         ...opts,
       })
@@ -434,8 +457,8 @@ export function apply(ctx, config = {}) {
       vConfig.setTrustTier(skillName, tier)
       const target = entries.find((e) => e.name === skillName)
       if (target) target.trustTier = tier
-      if (config.lockfilePath) {
-        await updateLockfileEntry(config.lockfilePath, skillName, { trustTier: tier })
+      if (effectiveLockfilePath) {
+        await updateLockfileEntry(effectiveLockfilePath, skillName, { trustTier: tier })
       }
       provider.scheduleInvalidate()
     },
@@ -444,8 +467,8 @@ export function apply(ctx, config = {}) {
       if (target) {
         target.approvedScripts = { ...(target.approvedScripts ?? {}), [canonicalRel]: fileSha256 }
       }
-      if (config.lockfilePath && target) {
-        await updateLockfileEntry(config.lockfilePath, skillName, { approvedScripts: target.approvedScripts })
+      if (effectiveLockfilePath && target) {
+        await updateLockfileEntry(effectiveLockfilePath, skillName, { approvedScripts: target.approvedScripts })
       }
     },
     setActiveSkillDenyList(skillName, foreignTools) {
@@ -473,8 +496,8 @@ export function apply(ctx, config = {}) {
       const prevLen = entries.length
       entries = entries.filter((e) => e.name !== skillName)
       activeDenyMap.delete(skillName)
-      if (config.lockfilePath) {
-        await removeSkillFromLock(skillName, config.lockfilePath, options)
+      if (effectiveLockfilePath) {
+        await removeSkillFromLock(skillName, effectiveLockfilePath, options)
       }
       if (entries.length === prevLen) return err('NOT_FOUND', `Skill ${skillName} not found`)
       provider.scheduleInvalidate()
@@ -487,14 +510,14 @@ export function apply(ctx, config = {}) {
         skillName,
         skillDir: entry.skillDir,
         outputDir,
-        lockfilePath: config.lockfilePath,
+        lockfilePath: effectiveLockfilePath ?? undefined,
       })
       const rawEntry = entries.find((e) => e.name === skillName)
       if (rawEntry) rawEntry.graduatedBundle = res.packageName
       provider.scheduleInvalidate()
       return res
     },
-    async saveLock(lockfilePath = config.lockfilePath) {
+    async saveLock(lockfilePath = effectiveLockfilePath) {
       if (!lockfilePath) return err('NO_LOCKFILE_PATH', 'lockfilePath is not configured')
       const current = await readLockfile(lockfilePath)
       await writeLockfile(lockfilePath, current)
@@ -508,11 +531,11 @@ export function apply(ctx, config = {}) {
     () => {
       const unsub = vConfig.subscribe(() => provider.scheduleInvalidate())
 
-      if (config.lockfilePath && config.autoHydrate !== false) {
+      if (effectiveLockfilePath && config.autoHydrate !== false) {
         Promise.resolve()
           .then(async () => {
             if (!isFiberLive(ctx)) return
-            await service.hydrateFromLock(config.lockfilePath)
+            await service.hydrateFromLock(effectiveLockfilePath)
           })
           .catch(() => {
             // Isolate startup hydration errors
@@ -561,12 +584,16 @@ export function apply(ctx, config = {}) {
     return commands.register({
       name: 'graft',
       description: 'Manage grafted external skills (add, list, audit, trust, remove, graduate).',
+      // DSH 0.4.1-alpha.1: an argued slash line is only admitted when the
+      // command declares an input hint; otherwise the client treats
+      // `/graft add ...` as a plain model message.
+      input: { hint: '<add <spec> | list | audit <dir> | trust <name> <tier> | remove <name> | graduate <name> <outDir>>' },
       handler: async (invocation) => {
         try {
           const rawArgs =
             typeof invocation === 'string'
               ? invocation
-              : (invocation?.args ?? invocation?.rawArgs ?? invocation?.input ?? '')
+              : (invocation?.rawInput ?? invocation?.args ?? invocation?.rawArgs ?? invocation?.input ?? '')
           const text = await handleGraftCommand(service, rawArgs)
           const isError = typeof text === 'string' && (text.startsWith('Error:') || text.startsWith('Add failed'))
           return { kind: isError ? 'error' : 'success', text: String(text ?? '') }
@@ -600,6 +627,7 @@ export {
   computeSkillFolderHash,
   readLockfile,
   writeLockfile,
+  resolveDefaultHomeLockfile,
   admitSkillToStore,
   loadEntriesFromLockfile,
   updateLockfileEntry,

@@ -1,0 +1,113 @@
+# dsh-skill-graft
+
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3366CC?style=flat-square&labelColor=2B3245)](LICENSE)
+[![DSH plugin](https://img.shields.io/badge/dsh--plugin-✅-green)](https://github.com/topics/dsh-plugin)
+[![Node](https://img.shields.io/badge/node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933?style=flat-square&labelColor=2B3245)](#compatibilidade)
+
+**Enxerte ecossistemas externos de Agent Skills no DeepSeek Harness com segurança — auditoria de cadeia de suprimentos, adaptação PTC, fragmentação antitruncamento, guardas rígidas de ferramentas e graduação para plugin nativo.**
+
+<!-- automd:compat -->
+> Compatibilidade: DSH `^0.4.1-alpha.1` (alinhado ao modo PTC `run_code` padrão e Cordis 4.3) · Node `^24.22.3 || >=26.13.1` · Apache-2.0 · Cordis ID `perrylink-skill-graft` · Última verificação `dsh-v0.4.1-alpha.1` (2026-12-30) · Plugin comunitário, sem afiliação com a DeepSeek
+<!-- /automd:compat -->
+
+[简体中文](README.md) · [English](README.en.md) · [Español](README.es.md) · [Português](README.pt.md) · [हिन्दी](README.hi.md)
+
+```sh
+dsh plugin --profile web add dsh-skill-graft
+```
+
+> **Checklist dos primeiros 5 minutos**: (1) Zero configuração inicial — o lockfile é salvo por padrão em `~/.dsh/skill-graft/dsh-skills-lock.json` (`0o700`/`0o600`), sem poluir a raiz do seu projeto; (2) skills externos com alertas estáticos de alto risco entram automaticamente em `quarantined` (`modelInvocable: false`), e scripts exigem cartão de aprovação SHA-256 com remoção de variáveis `DSH_*`; (3) reinicializações a frio restauram automaticamente todos os skills, níveis de confiança e aprovações.
+
+### O que testar primeiro após instalar
+
+> Execute `/graft add local:<diretorio-do-skill>` para auditar e importar um `SKILL.md` ou `.mdc` local, depois `/graft list` para ver o nível de confiança e fragmentação, ou peça ao modelo para chamar `graft_search`.
+
+## O que é
+
+`dsh-skill-graft` é um plugin ESM host-side sem dependências de terceiros para o DeepSeek Harness (DSH) `0.4.x`. Ele traz skills externos — GitHub, `skills.sh`, `/.well-known/skills/`, ClawHub, Claude Code (incluindo pacotes de plugins) e regras `.mdc` do Cursor — para o runtime nativo do DSH de forma segura e determinística.
+
+**Divisão clara de responsabilidades: o isolamento de execução fica com o sandbox oficial, a defesa geral contra prompt injection e vazamento de segredos fica com `dsh-defend` / `dsh-security-pack`, e a admissão, adaptação PTC, fragmentação e graduação de skills externos ficam com este pacote.**
+
+Ele nunca sobrescreve o prefixo do system prompt, nunca oculta skills nativos do DSH (colisões são renomeadas automaticamente para `graft-<source>-<name>`) e não adiciona uma Web UI paralela, reutilizando Skills nativos, ferramentas PTC, comandos `/` e cartões de aprovação.
+
+## Início rápido em 3 passos
+
+### 1. Instalação
+
+```sh
+# Via npm (recomendado após publicação)
+dsh plugin --profile web add dsh-skill-graft
+
+# Ou a partir de um diretório local (desenvolvimento / verificação)
+dsh plugin --profile web add D:\DSHproject\repos\dsh-skill-graft --ignore-scripts
+```
+
+### 2. Configuração mínima (funciona sem configuração)
+
+```yaml
+- insert:
+    - id: perrylink-skill-graft
+      name: dsh-skill-graft
+      config:
+        dshHome: ""
+        lockfilePath: ""
+        autoHydrate: true
+        volatileConfig:
+          defaultTimeoutMs: 30000
+          catalogBudgetChars: 8000
+```
+
+### 3. Verificação e remoção
+
+```sh
+# macOS / Linux
+dsh --profile web --dump-config | grep -A3 'id: perrylink-skill-graft'
+
+# Windows PowerShell
+dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-graft' -Context 0,3
+
+# Remover: dsh plugin --profile web remove dsh-skill-graft
+```
+
+### Instalar pelo DSH Desktop Marketplace
+
+Todos os plugins PerryLink podem ser encontrados no marketplace integrado do DSH Desktop: **Marketplace → Sources → Add Source → colar** `https://perrylink-dsh-catalog.perrylink.workers.dev/catalog-source.json` **→ Selecionar**.
+
+## Recursos principais
+
+- **Descoberta multifonte e desempacotamento seguro**: Descobre `**/SKILL.md` aninhados (profundidade `<= 4`) e `.cursor/rules/*.mdc`; desempacota plugins do Claude Code extraindo apenas `skills/` e `commands/`; isola clones do GitHub com `GIT_CONFIG_NOSYSTEM=1` e fixação de commit de 40 caracteres; remove diretivas `install`/`postinstall` do ClawHub e força quarentena.
+- **Portão de segurança Camada 1 e lockfile v2**: Executa regras estáticas `SEC-001`–`SEC-010` antes da admissão para bloquear path traversal, escapes de symlink, `node_modules/` inesperados, caracteres Unicode bidi/ocultos e `curl | sh`; usa hash SHA-256 de diretório compatível com `skills.sh` v2.
+- **Adaptação PTC e fragmentação antitruncamento**: Detecta o modo `run_code` e adiciona mapeamento determinístico `tools.*`; divide documentos acima de `6.000` caracteres em índice inicial (`<= 4.000` caracteres) + leitura sob demanda via `graft_read_section`, evitando o corte de `8.192` caracteres do DSH; lê `references/` bloqueando `../`.
+- **Guarda monotônica e recuperação a frio**: Aplica `disallowed-tools` via `ctx.tools.guard()` (independente de ordem e não contornável) e reconstrói o estado da sessão com `ctx.sessionProjections` sem gravar eventos `Session.append()`.
+- **Aprovação SHA-256 de scripts e runner `fork` isolado**: `graft_run_script` valida contenção `realpath` em `scripts/`, exige cartão de aprovação com SHA-256 e contagem regressiva, limpa variáveis `DSH_*` e suporta Jobs LEV-7; `graft_run_forked` executa skills `context: fork` em subagente isolado somente leitura.
+- **Graduação para plugin nativo**: Com telemetria de 7 dias e extração de flags CLI, compila skills de script frequentes em um `dsh.bundle` independente de DSH `0.4.x`.
+
+## Comandos e ferramentas
+
+| Superfície | Nome | Concorrência / Aprovação | Finalidade |
+| --- | --- | --- | --- |
+| Comando `/` | `/graft add <spec>` | Grava lockfile | Audita e importa de `local:`, `github:`, `skills.sh:`, `/.well-known/skills/` ou `clawhub:` |
+| Comando `/` | `/graft list` | Somente leitura | Lista skills enxertados, arquétipo, nível de confiança e fragmentação |
+| Comando `/` | `/graft audit <dir>` | Somente leitura | Executa auditoria estática Camada 1 e SHA-256 v2 em diretório local |
+| Comando `/` | `/graft trust <name> <tier>` | Grava lockfile | Atualiza em tempo real o nível de confiança (`quarantined` / `sandboxed` / `trusted`) |
+| Comando `/` | `/graft remove <name>` | Grava lockfile | Remove um skill enxertado e atualiza o lockfile |
+| Comando `/` | `/graft graduate <name> <outDir>` | Grava disco | Compila um skill frequente em um `dsh.bundle` nativo de DSH `0.4.x` |
+| Ferramenta | `graft_search` | Segura em paralelo | Busca skills enxertados (exclui `quarantined` por padrão) |
+| Ferramenta | `graft_read_section` | Segura em paralelo | Lê seções por `sectionId` ou documentos contidos em `references/` |
+| Ferramenta | `graft_inspect` | Segura em paralelo | Executa auditoria Camada 1 e cálculo de hash em diretório local |
+| Ferramenta | `graft_run_script` | Não concorrente · Aprovação | Executa script aprovado por SHA-256 em `scripts/` com ambiente limpo |
+| Ferramenta | `graft_run_forked` | Segura em paralelo | Executa skill `context: fork` em subagente isolado somente leitura |
+
+## Segurança e compatibilidade
+
+- **Limites**: Plugins do DSH compartilham processo com o host; `ctx.sandbox` restringe escrita em disco, mas não atua como firewall de rede do SO. Veja [SECURITY.md](SECURITY.md) e [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Capacidades declaradas**: `fs:read`, `fs:write`, `subprocess`, `network:egress`, `credentials:read`, `system-prompt:write`, `tools:register` e rótulo `prompt-modification` (usado estritamente para anexar regras passivas `.mdc` via `globs`).
+- **Compatibilidade**: DSH `^0.4.1-alpha.1` (verificado nos perfis `lab` e `web` nos 5 testes de fumaça), Node.js `^24.22.3 || >=26.13.1`, Windows / macOS / Linux.
+
+## Desenvolvimento e licença
+
+```sh
+npm test
+```
+
+Licenciado sob **Apache-2.0** (veja [package.json](LICENSE)).
