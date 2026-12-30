@@ -29,7 +29,7 @@ export const DROPPED_FIELD_SEVERITY = Object.freeze({
 })
 
 export const DROPPED_FIELD_HINTS = Object.freeze({
-  hooks: 'Host hooks are not executed by dsh-skill-graft; compile via dsh-agent-bridge / dsh-permission-rules.',
+  hooks: 'Host hooks are not executed by dsh-skill-graft; compile via dsh-agent-graft / dsh-permission-rules.',
   monitors: 'Background monitors are host-specific and omitted during static grafting.',
   bin: 'Bundled host binaries are excluded for supply-chain safety; port to sandboxed scripts/ or native plugin.',
   workflows: 'Host workflow orchestration is omitted; invoke steps explicitly in DSH.',
