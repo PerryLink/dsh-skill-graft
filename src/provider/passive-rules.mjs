@@ -5,8 +5,6 @@
  * (high order, tail slot) and optionally emits a compact compaction-resilient active-skill anchor.
  */
 
-import path from 'node:path'
-
 export const PASSIVE_RULES_CONTEXT_NAME = 'perrylink-skill-graft:passive-rules'
 export const PASSIVE_RULES_CONTEXT_ORDER = 130
 export const PASSIVE_RULES_DYNAMIC_CONTEXT_NAME = 'perrylink-skill-graft:passive-rules-dynamic'
@@ -30,16 +28,32 @@ function globToRegex(glob) {
   return new RegExp(`^${escaped}$`, 'i')
 }
 
+function toPosixPath(value) {
+  return String(value ?? '').trim().replace(/\\/g, '/')
+}
+
 export function normalizePathForGlob(filePath, projectDir) {
-  let raw = String(filePath ?? '').trim()
+  let raw = toPosixPath(filePath)
   if (!raw) return ''
-  if (projectDir && (path.isAbsolute(raw) || /^[a-zA-Z]:[\\/]/.test(raw))) {
-    const rel = path.relative(projectDir, raw)
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-      raw = rel
+  let base = toPosixPath(projectDir)
+  if (base.length > 1) base = base.replace(/\/+$/, '')
+  if (base) {
+    // Relativize against projectDir without relying on host OS path semantics,
+    // so Windows drive paths behave identically on POSIX hosts (and vice versa).
+    const foldCase =
+      /^[a-zA-Z]:\//.test(raw) ||
+      /^[a-zA-Z]:\//.test(base) ||
+      raw.startsWith('//') ||
+      base.startsWith('//')
+    const rawCmp = foldCase ? raw.toLowerCase() : raw
+    const baseCmp = foldCase ? base.toLowerCase() : base
+    const prefix = base.endsWith('/') ? base : base + '/'
+    const prefixCmp = foldCase ? prefix.toLowerCase() : prefix
+    if (rawCmp.startsWith(prefixCmp)) {
+      raw = raw.slice(prefix.length)
     }
   }
-  return raw.replace(/\\/g, '/').replace(/^\.\//, '')
+  return raw.replace(/^\.\//, '')
 }
 
 export function matchGlob(globPattern, relPath, projectDir) {
