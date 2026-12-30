@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# dsh-skill-graft bundle patch: mount the DSH 0.4.x native external skill graft plugin.
+- insert:
+    - id: perrylink-skill-graft
+      name: dsh-skill-graft

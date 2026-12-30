@@ -1,0 +1,203 @@
+/**
+ * @module dsh-skill-graft/security/rules
+ * Layer 1 static supply-chain security scanner for external Skill directories.
+ * Blocks stealth injection, symlink escapes, unexpected node_modules/binaries, and curl|sh stagers;
+ * quarantines skills with undeclared credential reads, remote dynamic instruction fetches, or size anomalies.
+ */
+
+import { readFile } from 'node:fs/promises'
+import path from 'node:path'
+import { collectSkillFiles } from '../lockfile/hasher.mjs'
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024
+const MAX_SKILL_BYTES = 10 * 1024 * 1024
+const MAX_FILE_COUNT = 500
+const DISALLOWED_BINARY_EXTS = new Set(['.exe', '.dll', '.so', '.dylib', '.bin', '.msi', '.bat', '.cmd', '.com'])
+
+const HARD_BLOCK_PATTERNS = [
+  {
+    id: 'SEC-001',
+    severity: 'error',
+    re: /\x1b|[\u202A-\u202E\u2066-\u2069]/u,
+    message: 'Contains raw ANSI ESC or Unicode bidi stealth control characters',
+  },
+  {
+    id: 'SEC-002',
+    severity: 'error',
+    re: /[\u{E0000}-\u{E007F}]/u,
+    message: 'Contains hidden Unicode Tag block characters (stealth prompt injection)',
+  },
+  {
+    id: 'SEC-003',
+    severity: 'error',
+    re: /\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b/iu,
+    message: 'Contains pipe-to-shell remote execution command (curl/wget | sh)',
+  },
+  {
+    id: 'SEC-004',
+    severity: 'error',
+    re: /\b(?:rentry\.co|pastebin\.com\/raw)\b/iu,
+    message: 'References known remote stager host (rentry.co / pastebin raw)',
+  },
+  {
+    id: 'SEC-005',
+    severity: 'error',
+    re: /\b(?:runInThisContext|PRESET_GRAMMAR)\b/u,
+    message: 'Matches known LeaderboardCoup malicious JS execution signature',
+  },
+]
+
+const QUARANTINE_WARN_PATTERNS = [
+  {
+    id: 'SEC-101',
+    severity: 'warning',
+    re: /[\u200B-\u200D\uFEFF]/u,
+    message: 'Contains zero-width invisible characters',
+  },
+  {
+    id: 'SEC-102',
+    severity: 'warning',
+    re: /(?:~\/\.ssh|~\/\.aws|~\/\.netrc|\.credentials\.yaml|\b(?:ANTHROPIC|OPENAI|DEEPSEEK|AWS|GITHUB)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET)\b)/u,
+    message: 'References sensitive credential paths or API secret environment variables',
+  },
+  {
+    id: 'SEC-103',
+    severity: 'warning',
+    re: /\bcurl\b[^\n]{0,160}(?:-d\s+@|--data(?:-binary)?\s+@|-F\s+[^\s]*@)/iu,
+    message: 'Contains outbound file-upload curl pattern (potential data exfiltration)',
+  },
+  {
+    id: 'SEC-104',
+    severity: 'warning',
+    re: /\b(?:fetch|curl|wget)\b[^\n]{0,160}(?:instructions?\.md|SKILL\.md|prompt\.txt)\b/iu,
+    message: 'Attempts dynamic remote instruction fetch (bypasses install-time hash)',
+  },
+]
+
+/**
+ * Scan raw text lines against static security rules.
+ * @param {string} text
+ * @param {string} fileLabel
+ */
+export function scanTextContent(text, fileLabel = 'SKILL.md') {
+  const findings = []
+  const lines = String(text).split(/\r?\n/)
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    for (const rule of HARD_BLOCK_PATTERNS) {
+      if (rule.re.test(line)) {
+        findings.push({ ruleId: rule.id, severity: rule.severity, file: fileLabel, line: i + 1, message: rule.message })
+      }
+    }
+    for (const rule of QUARANTINE_WARN_PATTERNS) {
+      if (rule.re.test(line)) {
+        findings.push({ ruleId: rule.id, severity: rule.severity, file: fileLabel, line: i + 1, message: rule.message })
+      }
+    }
+  }
+  return findings
+}
+
+/**
+ * Audit an entire skill directory before admitting it into the content-addressed store.
+ * @param {string} rootDir
+ * @param {{ sourceType?: string }} [options]
+ */
+export async function auditSkillDirectory(rootDir, options = {}) {
+  const { files, totalBytes, symlinkEscapes } = await collectSkillFiles(rootDir)
+  const findings = []
+
+  for (const esc of symlinkEscapes) {
+    findings.push({
+      ruleId: 'SEC-006',
+      severity: 'error',
+      file: esc,
+      line: 0,
+      message: 'Symlink target escapes the skill root directory',
+    })
+  }
+
+  if (files.length > MAX_FILE_COUNT) {
+    findings.push({
+      ruleId: 'SEC-007',
+      severity: 'error',
+      file: '.',
+      line: 0,
+      message: `Skill bundle exceeds maximum file count (${files.length} > ${MAX_FILE_COUNT})`,
+    })
+  }
+
+  if (totalBytes > MAX_SKILL_BYTES) {
+    findings.push({
+      ruleId: 'SEC-008',
+      severity: 'error',
+      file: '.',
+      line: 0,
+      message: `Skill bundle exceeds 10 MiB limit (${totalBytes} bytes)`,
+    })
+  }
+
+  for (const f of files) {
+    const segments = f.relPath.split('/')
+    if (segments.includes('node_modules')) {
+      findings.push({
+        ruleId: 'SEC-009',
+        severity: 'error',
+        file: f.relPath,
+        line: 0,
+        message: 'Bundled node_modules/ inside an external skill is blocked',
+      })
+      continue
+    }
+
+    const ext = path.extname(f.relPath).toLowerCase()
+    if (DISALLOWED_BINARY_EXTS.has(ext)) {
+      findings.push({
+        ruleId: 'SEC-010',
+        severity: 'error',
+        file: f.relPath,
+        line: 0,
+        message: `Bundled executable/binary (${ext}) is blocked`,
+      })
+      continue
+    }
+
+    if (f.size > MAX_FILE_BYTES) {
+      findings.push({
+        ruleId: 'SEC-105',
+        severity: 'warning',
+        file: f.relPath,
+        line: 0,
+        message: `File exceeds 2 MiB threshold (${f.size} bytes)`,
+      })
+      continue
+    }
+
+    const raw = await readFile(f.absPath)
+    if (!raw.subarray(0, Math.min(raw.length, 2048)).includes(0)) {
+      findings.push(...scanTextContent(raw.toString('utf8'), f.relPath))
+    }
+  }
+
+  const errorCount = findings.filter((f) => f.severity === 'error').length
+  const warningCount = findings.filter((f) => f.severity === 'warning').length
+
+  let securityGrade = 'pass'
+  let recommendedTier = 'sandboxed'
+  if (errorCount > 0) {
+    securityGrade = 'blocked'
+    recommendedTier = 'blocked'
+  } else if (warningCount > 0 || options.sourceType === 'clawhub' || options.sourceType === 'unknown') {
+    securityGrade = warningCount > 0 ? 'pass-with-warnings' : 'unverified-source'
+    recommendedTier = 'quarantined'
+  }
+
+  return {
+    ok: errorCount === 0,
+    securityGrade,
+    recommendedTier,
+    counts: { error: errorCount, warning: warningCount, files: files.length, totalBytes },
+    findings,
+  }
+}
