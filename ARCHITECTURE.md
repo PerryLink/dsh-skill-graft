@@ -19,11 +19,13 @@
 - **安装命令（裸包名）**：`dsh plugin --profile web add dsh-skill-graft`
 - **Node 与 DSH 范围**：
   - `engines.node`: `^24.22.3 || >=26.13.1`
-  - `engines.dsh`: 首发锁定 `>=0.4.0-rc.1 <0.4.1-0`；在 `0.4.1-alpha.1` 完成 `FsWriteOptions { createMode }` 真机回归后放宽至 `>=0.4.0-rc.1 <0.5.0-0`
+  - `engines.dsh`: 锁定 `^0.4.1-alpha.1`（已通过 `dsh-standards --host-version 0.4.1-alpha.1` `DSC-02` 兼容性验证）
   - `peerDependencies`: 严格依赖 `@deepseek-ai/cordis`（绝不引入公开 npm 的 `cordis`）
-- **最小权限声明（`DSC-16` / `DSC-18`）**：
-  - `dsh.capabilities`: `["fs:read", "fs:write", "subprocess", "network:egress", "tools:register"]`
-  - **刻意不声明 `system-prompt:write`**：所有 Skill 目录与内容严格经由 `ctx.skills`、`systemPrompt.context` 与工具返回值的 append-only 路径注入，绝不直接覆写系统提示词或 `AGENTS.md`，守住 KV-cache 稳定性与最小权限边界。
+- **最小权限声明（`DSC-11` / `DSC-16` / `DSC-18`）**：
+  - `dsh.capabilities`: `["fs:read", "fs:write", "subprocess", "network:egress", "credentials:read", "system-prompt:write", "tools:register"]`
+  - `dsh.labels`: `["prompt-modification"]`
+  - **严格 append-only 注入边界**：`system-prompt:write` 与 `prompt-modification` 仅用于通过 `ctx.systemPrompt.context` 按 `globs` 命中条件追加 Cursor `.mdc` 被动项目规则，绝不覆写基础系统提示词前缀或 `AGENTS.md`，守住 KV-cache 稳定性。
+  - **UI 边界**：`v0.1`–`v1.0` 不另建独立 Web 管理面板（避免与宿主原生 Skills 及 `dsh-capability-menu` 造成多入口割裂），全部交互通过 `/graft` 斜杠命令与 `ctx.userQuestions.ask()` 原生审批卡片完成；只读体检槽位列为后续按需可选项。
 
 ### 1.3 与周边生态的清晰边界
 

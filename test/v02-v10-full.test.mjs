@@ -10,12 +10,17 @@ import { readLockfile } from '../src/lockfile/hasher.mjs'
 import { discoverNestedSkills, discoverCursorRules, inspectClaudePluginBundle } from '../src/importers/local-agents.mjs'
 import { parseSourceSpecifier, importFromSkillsSh, importFromClawHub } from '../src/importers/remote.mjs'
 import { mapDisallowedToolsToDsh, createSkillToolGuard, createGraftSessionProjection } from '../src/guard/tool-guard.mjs'
-import { runGraftedScript, buildScrubbedEnv } from '../src/runner/script-runner.mjs'
+import {
+  runGraftedScript,
+  buildScrubbedEnv,
+  APPROVAL_QUESTION_ID,
+  APPROVE_OPTION_LABEL,
+} from '../src/runner/script-runner.mjs'
 import { selectPassiveRulesForFiles } from '../src/provider/passive-rules.mjs'
 import { runForkedGraftSkill } from '../src/fork/fork-runner.mjs'
 import { createSkillTelemetry, graduateSkillToNativeBundle } from '../src/graduate/graduator.mjs'
 import { handleGraftCommand } from '../src/commands.mjs'
-import { apply, buildGraftTools } from '../src/index.mjs'
+import { apply, buildGraftTools, inject } from '../src/index.mjs'
 
 const MOCK_WELL_KNOWN = ['http:', '', '127.0.0.1:8787', '.well-known', 'skills'].join('/')
 
@@ -27,6 +32,13 @@ async function withTempDir(fn) {
     await rm(dir, { recursive: true, force: true })
   }
 }
+
+test('Cordis 4.3 inject export is a string array (never an object)', () => {
+  assert.ok(Array.isArray(inject))
+  for (const dep of inject) {
+    assert.equal(typeof dep, 'string')
+  }
+})
 
 test('volatile config hot-updates trust tiers & disabled skills without restart', () => {
   const cfg = createVolatileConfig()
@@ -171,7 +183,7 @@ test('skills.sh /.well-known/skills/ and ClawHub fetchers stage, strip install d
   })
 })
 
-test('ctx.tools.guard blocks disallowed tools and ctx.sessionProjections folds cold-resume state', () => {
+test('ctx.tools.guard returns reason string on deny and undefined on allow; projection folds state', () => {
   const mapped = mapDisallowedToolsToDsh(['Write', 'Bash(git:*)'])
   assert.ok(mapped.includes('str_replace_editor'))
   assert.ok(mapped.includes('graft_run_script'))
@@ -187,21 +199,24 @@ test('ctx.tools.guard blocks disallowed tools and ctx.sessionProjections folds c
   }
   const activeDeny = new Map([['audit-only', mapped]])
   const guard = createSkillToolGuard(mockCtx, () => activeDeny)
-  assert.equal(registeredGuard({ name: 'str_replace_editor' }).deny, true)
+  const denyReason = registeredGuard({ name: 'str_replace_editor' })
+  assert.equal(typeof denyReason, 'string')
+  assert.match(denyReason, /audit-only/)
   assert.equal(registeredGuard({ name: 'graft_search' }), undefined)
   guard.dispose()
 
   const proj = createGraftSessionProjection()
-  let st = proj.initialState()
+  let st = proj.init()
   st = proj.apply(st, { toolName: 'skill', arguments: { name: 'audit-only' } })
   st = proj.apply(st, { toolName: 'graft_read_section', arguments: { name: 'audit-only', sectionId: 's1' } })
   st = proj.apply(st, { toolName: 'graft_run_script', arguments: {} })
   assert.deepEqual(st.activeSkills, ['audit-only'])
   assert.deepEqual(st.readSections['audit-only'], ['s1'])
   assert.equal(st.scriptRuns, 1)
+  assert.equal(proj.view(st), 'graft:1 | scripts:1')
 })
 
-test('graft_run_script enforces quarantine, hash-bound approval, env scrubbing, path containment, and LEV-7 background jobs', async () => {
+test('graft_run_script aligns with DSH 0.4.1-alpha.1 userQuestions.ask, subprocess.spawn, env scrubbing, and LEV-7 jobs', async () => {
   await withTempDir(async (tmp) => {
     const scriptsDir = path.join(tmp, 'scripts')
     await mkdir(scriptsDir, { recursive: true })
@@ -220,10 +235,32 @@ test('graft_run_script enforces quarantine, hash-bound approval, env scrubbing, 
     assert.equal(escRes.ok, false)
     assert.equal(escRes.code, 'SCRIPT_PATH_ESCAPE')
 
+    // DSH 0.4.1-alpha.1 userQuestions.ask({ questions }) + subprocess.spawn({ argv })
     let approvedHash = null
+    let capturedAsk = null
+    let capturedSpawn = null
     const mockCtx = {
-      userQuestions: { async ask() { return 'approve' } },
+      workingDirectory: tmp,
+      userQuestions: {
+        async ask(req) {
+          capturedAsk = req
+          return { answers: [{ id: APPROVAL_QUESTION_ID, selected: [APPROVE_OPTION_LABEL] }] }
+        },
+      },
       credentials: { async resolve(ref) { return ref.name === 'MY_KEY' ? { value: 'secret-val' } : null } },
+      subprocess: {
+        async resolveExecutable(cmd) { return `/resolved/${cmd}` },
+        spawn(spec) {
+          capturedSpawn = spec
+          return {
+            done: Promise.resolve({ exitCode: 0, signal: null }),
+            collected: {
+              stdout: { readFrom: () => ({ text: JSON.stringify({ key: spec.env.MY_KEY, dsh: spec.env.DSH_SECRET || '' }) }) },
+              stderr: { readFrom: () => ({ text: '' }) },
+            },
+          }
+        },
+      },
     }
     const okRes = await runGraftedScript(
       mockCtx,
@@ -233,6 +270,9 @@ test('graft_run_script enforces quarantine, hash-bound approval, env scrubbing, 
     )
     assert.equal(okRes.ok, true)
     assert.ok(approvedHash && approvedHash.length === 64)
+    assert.equal(capturedAsk.questions[0].id, APPROVAL_QUESTION_ID)
+    assert.equal(capturedSpawn.argv[0], '/resolved/node')
+    assert.equal(capturedSpawn.env.DSH_SECRET, undefined)
     const parsedOut = JSON.parse(okRes.stdout.trim())
     assert.equal(parsedOut.key, 'secret-val')
     assert.equal(parsedOut.dsh, '')
@@ -260,7 +300,7 @@ test('graft_run_script enforces quarantine, hash-bound approval, env scrubbing, 
   })
 })
 
-test('startup hydration, /graft add, lockfile persistence, passive .mdc hook, auto tools.guard, and references/ reading work end-to-end', async () => {
+test('startup hydration, /graft command handler, passive .mdc systemPrompt.context({ name, order, text }), auto tools.guard, and references/ reading work end-to-end', async () => {
   await withTempDir(async (tmp) => {
     const srcSkill = path.join(tmp, 'src-readonly')
     const storeRoot = path.join(tmp, 'store')
@@ -277,21 +317,49 @@ test('startup hydration, /graft add, lockfile persistence, passive .mdc hook, au
     await writeFile(path.join(mdcDir, 'ts.mdc'), '---\nglobs: src/**/*.ts\nalwaysApply: false\n---\nUse strict TS.')
 
     let registeredGuard = null
-    let passiveHookFn = null
-    const mockCtx = {
-      fiber: { isLive: true },
-      workingDirectory: tmp,
+    let registeredContextSpec = null
+    let registeredCommand = null
+
+    const services = {
       tools: {
         guard(fn) {
           registeredGuard = fn
           return () => {}
         },
-      },
-      systemPrompt: {
-        context(_id, fn) {
-          passiveHookFn = fn
+        register() {
           return () => {}
         },
+      },
+      commands: {
+        register(cmd) {
+          assert.equal(typeof cmd.handler, 'function')
+          registeredCommand = cmd
+          return () => {}
+        },
+      },
+      systemPrompt: {
+        context(spec) {
+          assert.equal(typeof spec.name, 'string')
+          assert.equal(typeof spec.order, 'number')
+          assert.ok(Number.isFinite(spec.order))
+          assert.equal(typeof spec.text, 'function')
+          registeredContextSpec = spec
+          return () => {}
+        },
+      },
+    }
+
+    const mockCtx = {
+      fiber: { isLive: true },
+      workingDirectory: tmp,
+      get(key) {
+        return services[key]
+      },
+      inject(names, fn) {
+        if (names.every((n) => services[n])) {
+          fn(mockCtx)
+        }
+        return () => {}
       },
       effect(setup) {
         return setup()
@@ -300,10 +368,12 @@ test('startup hydration, /graft add, lockfile persistence, passive .mdc hook, au
 
     const svc = apply(mockCtx, { lockfilePath: lockPath, storeRoot, autoHydrate: false })
 
-    // 1. /graft add local skill + persistence
-    const addMsg = await handleGraftCommand(svc, `add local:${srcSkill}`)
-    assert.match(addMsg, /readonly-audit/)
-    await svc.registerEntry({
+    // 1. Registered DSH 0.4.1-alpha.1 command handler returns { kind, text }
+    const cmdAdd = await registeredCommand.handler({ args: `add local:${srcSkill}` })
+    assert.equal(cmdAdd.kind, 'success')
+    assert.match(cmdAdd.text, /readonly-audit/)
+
+    svc.registerEntry({
       name: 'ts',
       sourceType: 'cursor-mdc',
       skillDir: mdcDir,
@@ -311,17 +381,17 @@ test('startup hydration, /graft add, lockfile persistence, passive .mdc hook, au
       trustTier: 'sandboxed',
     })
 
-    // 2. Passive .mdc rules excluded from ctx.skills catalog, injected via systemPrompt.context
+    // 2. Passive .mdc rules excluded from ctx.skills catalog, synchronously injected via systemPrompt.context
     const catalog = await svc.list()
     assert.deepEqual(catalog.map((s) => s.name), ['readonly-audit'])
-    const ctxText = await passiveHookFn({ touchedFiles: ['src/app/main.ts'] })
+    const ctxText = registeredContextSpec.text({ touchedFiles: ['src/app/main.ts'] })
     assert.match(ctxText, /Use strict TS\./)
-    const emptyText = await passiveHookFn({ touchedFiles: ['README.md'] })
-    assert.equal(emptyText, '')
+    const emptyText = registeredContextSpec.text({ touchedFiles: ['README.md'] })
+    assert.equal(emptyText, undefined)
 
-    // 3. Loading readonly-audit auto-activates ctx.tools.guard for disallowed-tools
+    // 3. Loading readonly-audit auto-activates ctx.tools.guard returning reason string
     await svc.get('readonly-audit')
-    assert.equal(registeredGuard({ name: 'str_replace_editor' }).deny, true)
+    assert.equal(typeof registeredGuard({ name: 'str_replace_editor' }), 'string')
     assert.equal(registeredGuard({ name: 'graft_search' }), undefined)
 
     // 4. graft_read_section reads contained references/ and blocks traversal
@@ -333,7 +403,8 @@ test('startup hydration, /graft add, lockfile persistence, passive .mdc hook, au
     assert.equal(refEscape.ok, false)
 
     // 5. Trust update persists to lockfile and cold-restart auto-hydrates
-    await handleGraftCommand(svc, 'trust readonly-audit trusted')
+    const cmdTrust = await registeredCommand.handler({ args: 'trust readonly-audit trusted' })
+    assert.equal(cmdTrust.kind, 'success')
     const savedLock = await readLockfile(lockPath)
     assert.equal(savedLock.skills['readonly-audit'].trustTier, 'trusted')
 

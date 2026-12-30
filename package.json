@@ -50,7 +50,11 @@
       "subprocess",
       "network:egress",
       "credentials:read",
+      "system-prompt:write",
       "tools:register"
+    ],
+    "labels": [
+      "prompt-modification"
     ],
     "standards": {
       "schema": "dsh-levels/1",

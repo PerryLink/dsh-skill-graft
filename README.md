@@ -46,7 +46,9 @@ dsh plugin --profile web add dsh-skill-graft
 
 ## 安全与信任边界说明
 
-DSH 插件与宿主共享进程，`ctx.sandbox` 约束子进程文件写入边界而非 OS 级网络防火墙；静态规则、最小环境变量白名单与 `quarantined` 隔离区可显著降低供应链投毒与提示词注入风险，但无法在进程内证明第三方脚本绝对无外联行为。本插件 `dsh.capabilities` 按最小权限声明为 `["fs:read", "fs:write", "subprocess", "network:egress", "tools:register"]`，不声明 `system-prompt:write`。
+DSH 插件与宿主共享进程，`ctx.sandbox` 约束子进程文件写入边界而非 OS 级网络防火墙；静态规则、最小环境变量白名单与 `quarantined` 隔离区可显著降低供应链投毒与提示词注入风险，但无法在进程内证明第三方脚本绝对无外联行为。
+
+本插件 `dsh.capabilities` 按实际触发面诚实声明为 `["fs:read", "fs:write", "subprocess", "network:egress", "credentials:read", "system-prompt:write", "tools:register"]`，并标注 `dsh.labels: ["prompt-modification"]`。其中 `system-prompt:write` 与 `prompt-modification` 仅用于通过 `ctx.systemPrompt.context` 按 `globs` 命中条件追加 Cursor `.mdc` 被动项目规则，绝不覆写基础系统提示词前缀或 `AGENTS.md`。
 
 ## 本地测试
 

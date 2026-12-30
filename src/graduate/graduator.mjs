@@ -127,12 +127,13 @@ export async function graduateSkillToNativeBundle(opts) {
     keywords: ['dsh-plugin', 'deepseek-harness', 'cordis-plugin', 'graduated-skill'],
     engines: {
       node: '^24.22.3 || >=26.13.1',
-      dsh: '>=0.4.0-rc.1 <0.4.1-0',
+      dsh: '^0.4.1-alpha.1',
     },
     dsh: {
       manifestVersion: 1,
       bundle: { patch: './cordis.patch.yml' },
       capabilities: ['tools:register'],
+      labels: [],
     },
     scripts: { test: 'node --test test/*.test.mjs' },
   }
@@ -145,7 +146,7 @@ export async function graduateSkillToNativeBundle(opts) {
  */
 
 export const name = ${JSON.stringify(cordisId)}
-export const inject = { optional: ['tools'] }
+export const inject = ['tools']
 
 export function createNativeTool() {
   return {
@@ -168,7 +169,7 @@ ${propEntries.join('\n')}
           summary: { type: 'string' },
         },
       },
-      render: (res) => res.summary,
+      render: (_args, res) => [{ type: 'text', text: String(res?.summary ?? '') }],
     },
     isConcurrencySafe: () => true,
     async execute(input) {
@@ -178,8 +179,9 @@ ${propEntries.join('\n')}
 }
 
 export function apply(ctx) {
-  if (typeof ctx?.tools?.register === 'function') {
-    const dispose = ctx.tools.register(createNativeTool())
+  const tools = typeof ctx?.get === 'function' ? ctx.get('tools') : ctx?.tools
+  if (typeof tools?.register === 'function') {
+    const dispose = tools.register(createNativeTool())
     if (typeof ctx?.effect === 'function') ctx.effect(() => dispose, '${cordisId}:tools')
   }
 }
@@ -187,15 +189,18 @@ export function apply(ctx) {
 
   const smokeTest = `import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createNativeTool } from '../src/index.mjs'
+import { createNativeTool, inject } from '../src/index.mjs'
 
 test('${pkgName} tool contract passes strict v4.0 invariants', async () => {
+  assert.ok(Array.isArray(inject))
   const tool = createNativeTool()
   assert.ok(tool.description.length <= 200)
   assert.equal(tool.parameters.additionalProperties, false)
   assert.equal(tool.output.schema.additionalProperties, false)
   const res = await tool.execute({})
   assert.equal(res.ok, true)
+  const blocks = tool.output.render({}, res)
+  assert.ok(Array.isArray(blocks) && blocks[0].type === 'text')
 })
 `
 

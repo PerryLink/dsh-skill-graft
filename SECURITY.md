@@ -17,6 +17,8 @@ External endpoints contacted only on explicit user import (`/graft add`):
 
 No session transcripts or host credentials are forwarded to external endpoints.
 
+`dsh.capabilities` includes `system-prompt:write` and `dsh.labels` includes `prompt-modification` strictly for append-only `ctx.systemPrompt.context` injection of `globs`-matched passive `.mdc` project rules; the plugin never overwrites the base system prompt prefix or `AGENTS.md`.
+
 ## Reporting a Vulnerability
 
 Please report security issues privately via GitHub Security Advisories in this repository rather than opening a public issue. Include the `dsh-skill-graft` version, DSH host version, impact, and a minimal reproduction.

@@ -1,11 +1,11 @@
 /**
  * @module dsh-skill-graft/runner/script-runner
- * Sandboxed script runner (`graft_run_script`) with:
+ * Sandboxed script runner (`graft_run_script`) aligned with DSH 0.4.1-alpha.1:
  * - strict realpath containment inside `<skillDir>/scripts/`
- * - single-file SHA-256 hash-bound approval via `ctx.userQuestions.ask({ timeoutMs })`
+ * - single-file SHA-256 hash-bound approval via `ctx.userQuestions.ask({ questions, timeoutMs, agent, signal })`
  * - minimal env allowlist scrubbing (strips all DSH_* and host secrets)
  * - per-operation `ctx.credentials.resolve()` injection for declared `credentialRefs` (DSC-17)
- * - LEV-7 background Jobs delegation (`ctx.jobs.start`) for long-running scripts
+ * - DSH `ctx.subprocess.spawn({ argv, cwd, env, stdio, graceMs, signal })` execution + LEV-7 background Jobs
  */
 
 import { execFile } from 'node:child_process'
@@ -18,12 +18,27 @@ import { withScopedAbort } from '../runtime.mjs'
 
 const execFileAsync = promisify(execFile)
 
+export const APPROVAL_QUESTION_ID = 'graft-script-approval'
+export const APPROVE_OPTION_LABEL = 'Approve script'
+export const DENY_OPTION_LABEL = 'Deny'
+
+const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+
 const INTERPRETERS = {
   '.py': { cmd: 'python3', winCmd: 'python' },
   '.mjs': { cmd: 'node', winCmd: 'node' },
   '.js': { cmd: 'node', winCmd: 'node' },
   '.sh': { cmd: 'bash', winCmd: 'bash' },
   '.ps1': { cmd: 'pwsh', winCmd: 'powershell.exe', prefixArgs: ['-NoProfile', '-NonInteractive', '-File'] },
+}
+
+function getService(ctx, serviceName) {
+  if (!ctx) return undefined
+  if (typeof ctx.get === 'function') {
+    const svc = ctx.get(serviceName)
+    if (svc !== undefined) return svc
+  }
+  return ctx[serviceName]
 }
 
 /**
@@ -66,9 +81,22 @@ export async function resolveContainedScript(skillDir, relScript) {
   return { absPath: resolved, canonicalRel: `scripts/${rel.replace(/\\/g, '/')}` }
 }
 
+function isApprovedAnswer(answer) {
+  if (!answer || typeof answer !== 'object') return false
+  if (Array.isArray(answer.answers)) {
+    const item = answer.answers.find((entry) => entry?.id === APPROVAL_QUESTION_ID)
+    if (!item) return false
+    const custom = typeof item.custom === 'string' && item.custom.length > 0 ? item.custom : undefined
+    if (custom !== undefined) return false
+    const selected = Array.isArray(item.selected) ? item.selected : []
+    return selected.includes(APPROVE_OPTION_LABEL)
+  }
+  return false
+}
+
 /**
  * Execute a grafted skill's bundled script with hash-bound user approval,
- * scrubbed env, DSH sandbox/subprocess dispatch, and optional LEV-7 background Jobs.
+ * scrubbed env, DSH `subprocess.spawn` dispatch, and optional LEV-7 background Jobs.
  *
  * @param {any} ctx
  * @param {{
@@ -82,6 +110,8 @@ export async function resolveContainedScript(skillDir, relScript) {
  * @param {{
  *   onApprove?: (canonicalRel: string, fileSha256: string) => Promise<void> | void,
  *   approvalTimeoutMs?: number,
+ *   agent?: any,
+ *   signal?: AbortSignal,
  * }} [options]
  */
 export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
@@ -124,7 +154,8 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
   const approvedHash = skillRecord.approvedScripts?.[resolved.canonicalRel]
 
   if (approvedHash !== fileSha256) {
-    if (typeof ctx?.userQuestions?.ask !== 'function') {
+    const userQuestions = getService(ctx, 'userQuestions')
+    if (typeof userQuestions?.ask !== 'function') {
       return {
         ok: false,
         code: 'NO_PROVIDER',
@@ -136,15 +167,24 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
 
     const timeoutMs = options.approvalTimeoutMs ?? 30000
     try {
-      const answer = await ctx.userQuestions.ask({
+      const answer = await userQuestions.ask({
+        questions: [
+          {
+            id: APPROVAL_QUESTION_ID,
+            question: `Approve script ${skillRecord.name}/${resolved.canonicalRel}?`,
+            detail: `SHA-256: ${fileSha256.slice(0, 16)}... (env scrubbed; ctx.sandbox confines file writes, not OS network).`,
+            options: [
+              { label: APPROVE_OPTION_LABEL, description: 'Allow executing this exact script hash in a scrubbed sandbox.' },
+              { label: DENY_OPTION_LABEL, description: 'Block script execution.' },
+            ],
+          },
+        ],
         timeoutMs,
-        intent: { kind: 'approval', skill: skillRecord.name, script: resolved.canonicalRel, sha256: fileSha256 },
-        title: `Approve script ${skillRecord.name}/${resolved.canonicalRel}?`,
-        message: `SHA-256: ${fileSha256.slice(0, 16)}... (env scrubbed; ctx.sandbox confines file writes, not OS network).`,
-        options: ['approve', 'deny'],
+        agent: options.agent,
+        signal: options.signal ?? ctx?.fiber?.signal,
       })
-      const approved = answer === 'approve' || answer?.approved === true || answer?.choice === 'approve'
-      if (!approved) {
+
+      if (!isApprovedAnswer(answer)) {
         return {
           ok: false,
           code: 'APPROVAL_DENIED',
@@ -157,9 +197,10 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
         await options.onApprove(resolved.canonicalRel, fileSha256)
       }
     } catch (e) {
-      const code = e?.code === 'ASK_TIMED_OUT' || e?.code === 'BAD_TIMEOUT' || e?.code === 'NO_PROVIDER'
-        ? e.code
-        : 'APPROVAL_ERROR'
+      const code =
+        e?.code === 'ASK_TIMED_OUT' || e?.code === 'BAD_TIMEOUT' || e?.code === 'NO_PROVIDER'
+          ? e.code
+          : 'APPROVAL_ERROR'
       return {
         ok: false,
         code,
@@ -172,10 +213,11 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
 
   // Per-operation credential resolution via DSC-17 seam (never logged or persisted)
   const resolvedCreds = {}
-  if (Array.isArray(skillRecord.credentialRefs) && typeof ctx?.credentials?.resolve === 'function') {
+  const credentials = getService(ctx, 'credentials')
+  if (Array.isArray(skillRecord.credentialRefs) && typeof credentials?.resolve === 'function') {
     for (const key of skillRecord.credentialRefs) {
       try {
-        const res = await ctx.credentials.resolve({ name: key })
+        const res = await credentials.resolve({ name: key })
         if (res && typeof res.value === 'string') {
           resolvedCreds[key] = res.value
         }
@@ -190,18 +232,20 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
   const cmd = process.platform === 'win32' ? interp.winCmd : interp.cmd
   const args = [...(interp.prefixArgs ?? []), resolved.absPath, ...(Array.isArray(input.args) ? input.args.map(String) : [])]
   const execTimeout = typeof input.timeoutMs === 'number' && input.timeoutMs > 0 ? input.timeoutMs : 30000
+  const cwd = typeof ctx?.workingDirectory === 'string' ? ctx.workingDirectory : isolatedHome
 
   // LEV-7: Delegate long-running script to DSH background Jobs when requested and supported
-  if (input.background === true && typeof ctx?.jobs?.start === 'function') {
+  const jobs = getService(ctx, 'jobs')
+  if (input.background === true && typeof jobs?.start === 'function') {
     try {
-      const job = await ctx.jobs.start({
+      const job = await jobs.start({
         label: `graft:${skillRecord.name}/${resolved.canonicalRel}`,
         command: cmd,
         args,
-        cwd: typeof ctx?.workingDirectory === 'string' ? ctx.workingDirectory : isolatedHome,
+        cwd,
         env,
         sandbox: { readOnlyWorkspace: true },
-        signal: ctx?.fiber?.signal,
+        signal: options.signal ?? ctx?.fiber?.signal,
         cleanup: () => rm(isolatedHome, { recursive: true, force: true }),
       })
       return {
@@ -224,23 +268,37 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
     }
   }
 
+  const subprocess = getService(ctx, 'subprocess')
+
   try {
-    return await withScopedAbort(ctx?.fiber?.signal, execTimeout, async (signal) => {
-      if (typeof ctx?.subprocess?.run === 'function') {
-        const r = await ctx.subprocess.run({
-          command: cmd,
-          args,
-          cwd: typeof ctx?.workingDirectory === 'string' ? ctx.workingDirectory : isolatedHome,
+    return await withScopedAbort(options.signal ?? ctx?.fiber?.signal, execTimeout, async (signal) => {
+      if (typeof subprocess?.spawn === 'function') {
+        const executable =
+          typeof subprocess.resolveExecutable === 'function'
+            ? await subprocess.resolveExecutable(cmd, undefined, signal)
+            : cmd
+        const handle = subprocess.spawn({
+          argv: [executable, ...args],
+          cwd,
           env,
-          sandbox: { readOnlyWorkspace: true },
+          stdio: {
+            stdin: 'ignore',
+            stdout: { maxBytes: MAX_OUTPUT_BYTES },
+            stderr: { maxBytes: MAX_OUTPUT_BYTES },
+          },
+          graceMs: 5000,
           signal,
         })
+        const outcome = await handle.done
+        const exitCode = Number(outcome?.exitCode ?? (outcome?.signal ? 128 : 0))
+        const stdout = String(handle?.collected?.stdout?.readFrom?.(0)?.text ?? outcome?.stdout ?? '')
+        const stderr = String(handle?.collected?.stderr?.readFrom?.(0)?.text ?? outcome?.stderr ?? '')
         return {
-          ok: (r?.exitCode ?? 0) === 0,
-          code: (r?.exitCode ?? 0) === 0 ? 'OK' : 'NON_ZERO_EXIT',
-          stdout: String(r?.stdout ?? ''),
-          stderr: String(r?.stderr ?? ''),
-          exitCode: Number(r?.exitCode ?? 0),
+          ok: exitCode === 0,
+          code: exitCode === 0 ? 'OK' : 'NON_ZERO_EXIT',
+          stdout,
+          stderr,
+          exitCode,
         }
       }
 
@@ -248,7 +306,7 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
         cwd: isolatedHome,
         env,
         signal,
-        maxBuffer: 2 * 1024 * 1024,
+        maxBuffer: MAX_OUTPUT_BYTES,
       })
       return { ok: true, code: 'OK', stdout: String(stdout), stderr: String(stderr), exitCode: 0 }
     })

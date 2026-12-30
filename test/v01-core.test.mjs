@@ -201,7 +201,7 @@ test('apply(ctx) registers GraftSkillProvider (rank 250), disambiguates collisio
     assert.equal(registeredProvider.rank, 250)
     assert.equal(registeredTools.length, 5)
 
-    // Verify all tools pass strict v4.0 invariants
+    // Verify all tools pass strict 0.4.1-alpha.1 invariants (including ContentBlock[] render)
     const expectedConcurrencySafety = {
       graft_search: true,
       graft_read_section: true,
@@ -214,6 +214,8 @@ test('apply(ctx) registers GraftSkillProvider (rank 250), disambiguates collisio
       assert.equal(t.parameters.additionalProperties, false)
       assert.equal(t.output.schema.additionalProperties, false)
       assert.equal(t.isConcurrencySafe({}), expectedConcurrencySafety[t.name])
+      const blocks = t.output.render({}, { ok: true, count: 0, sectionId: 's1', title: 'T', chars: 1, securityGrade: 'pass', recommendedTier: 'sandboxed', errorCount: 0, warningCount: 0, code: 'OK', exitCode: 0, stderr: '', skill: 'x', mode: 'subagent', summary: 'ok' })
+      assert.ok(Array.isArray(blocks) && blocks.length >= 1 && blocks[0].type === 'text')
     }
 
     const list = await registeredProvider.list()
@@ -224,6 +226,17 @@ test('apply(ctx) registers GraftSkillProvider (rank 250), disambiguates collisio
     const pdf = list.find((s) => s.name === 'pdf-sop')
     assert.equal(pdf.metadata.chunked, true)
     assert.equal(pdf.invocation.modelInvocable, true)
+    assert.equal(pdf.rank, 250)
+    assert.equal(pdf.provider, 'perrylink-skill-graft')
+    assert.deepEqual(pdf.resourceBase, { kind: 'directory', path: okDir })
+    assert.ok(pdf.locator?.path)
+
+    // DSH 0.4.1-alpha.1 get(candidate) contract returns loaded skill with content
+    const loadedPdf = await registeredProvider.get(pdf)
+    assert.ok(loadedPdf && typeof loadedPdf.content === 'string')
+    assert.deepEqual(loadedPdf.resourceBase, { kind: 'directory', path: okDir })
+    // Reject foreign/spoofed candidate object
+    assert.equal(await registeredProvider.get({ ...pdf }), undefined)
 
     // Collision disambiguated + quarantined => modelInvocable: false
     const cua = list.find((s) => s.name === 'graft-clawhub-computer-use')

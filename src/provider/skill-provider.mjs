@@ -1,8 +1,10 @@
 /**
  * @module dsh-skill-graft/provider/skill-provider
- * Cordis 4.3 SkillProvider (rank 250) with per-skill fault isolation,
- * collision disambiguation against built-in/higher-priority skills,
- * quarantine enforcement, contained `references/` reader, and debounced catalog invalidation.
+ * Cordis 4.3 / DSH 0.4.1-alpha.1 SkillProvider (rank 250) with:
+ * - canonical SkillCandidate shape (`rank`, `locator`, `source`, `provider`, `resourceBase: { kind: 'directory', path }`)
+ * - stable candidate object identity for `get(candidate, options)`
+ * - per-skill fault isolation, collision disambiguation, quarantine enforcement
+ * - contained `references/` reader and synchronous passive-rules cache
  */
 
 import { readFile, realpath } from 'node:fs/promises'
@@ -17,8 +19,8 @@ export const GRAFT_PROVIDER_NAME = 'perrylink-skill-graft'
 
 const MAX_REFERENCE_CHARS = 8000
 
-function parseDisallowedTools(frontmatter) {
-  const raw = frontmatter?.['disallowed-tools'] ?? frontmatter?.disallowedTools
+function parseDisallowedTools(rawFields) {
+  const raw = rawFields?.['disallowed-tools'] ?? rawFields?.disallowedTools
   if (!raw) return []
   if (Array.isArray(raw)) return raw.map((v) => String(v).trim()).filter(Boolean)
   return String(raw)
@@ -28,7 +30,7 @@ function parseDisallowedTools(frontmatter) {
 }
 
 /**
- * Create a fault-isolated GraftSkillProvider backed by an in-memory registry snapshot.
+ * Create a fault-isolated GraftSkillProvider aligned with DSH 0.4.1-alpha.1 SkillProvider contract.
  * @param {{
  *   ctx?: any,
  *   getEntries: () => Array<{
@@ -49,6 +51,9 @@ function parseDisallowedTools(frontmatter) {
 export function createGraftSkillProvider(deps) {
   const diagnostics = new Map()
   const sectionCache = new Map()
+  // absEntryPath -> { candidate, effectiveName, trustTier, record }
+  const owned = new Map()
+  let passiveRulesCache = []
   let invalidateFn = null
   let debounceTimer = null
 
@@ -77,7 +82,10 @@ export function createGraftSkillProvider(deps) {
       const parsed = parseSkillDocument(raw, { fallbackName: entry.name, isMdc })
       const archetype = classifySkillArchetype(parsed, { hasScripts: entry.hasScripts, hasMcp: entry.hasMcp })
       const { effectiveName, collidedWith } = resolveName(parsed.name, entry.sourceType, reservedNames)
-      const disallowedTools = parseDisallowedTools(parsed.rawFields)
+      const disallowedTools =
+        Array.isArray(parsed.disallowedTools) && parsed.disallowedTools.length > 0
+          ? parsed.disallowedTools
+          : parseDisallowedTools(parsed.rawFields)
 
       const adapted = adaptSkillBodyForDsh(parsed.body, {
         skillDir: entry.skillDir,
@@ -90,6 +98,7 @@ export function createGraftSkillProvider(deps) {
       const chunked = buildCompactionSafeBody(effectiveName, adapted.body)
       sectionCache.set(effectiveName, {
         skillDir: entry.skillDir,
+        absEntry,
         sections: chunked.sections,
         archetype,
         trustTier: entry.trustTier,
@@ -103,30 +112,39 @@ export function createGraftSkillProvider(deps) {
 
       // Quarantined skills consume 0 model-catalog tokens until promoted by user
       const modelInvocable = entry.trustTier === 'quarantined' ? false : parsed.invocation.modelInvocable
+      const resourceBase = { kind: 'directory', path: entry.skillDir }
+      const metadata = {
+        provider: GRAFT_PROVIDER_NAME,
+        sourceType: entry.sourceType,
+        archetype,
+        trustTier: entry.trustTier,
+        chunked: chunked.chunked,
+        totalChars: chunked.totalChars,
+        collidedWith,
+        droppedFields: parsed.droppedFields,
+        disallowedTools,
+        globs: parsed.globs,
+        alwaysApply: parsed.alwaysApply,
+      }
 
       diagnostics.delete(entry.name)
       return {
-        name: effectiveName,
+        absEntry,
+        effectiveName,
         description: parsed.description,
-        body: chunked.renderedBody,
-        resourceBase: entry.skillDir,
         invocation: {
           modelInvocable,
           userInvocable: parsed.invocation.userInvocable,
         },
-        metadata: {
-          provider: GRAFT_PROVIDER_NAME,
-          sourceType: entry.sourceType,
-          archetype,
-          trustTier: entry.trustTier,
-          chunked: chunked.chunked,
-          totalChars: chunked.totalChars,
-          collidedWith,
-          droppedFields: parsed.droppedFields,
-          disallowedTools,
-          globs: parsed.globs,
-          alwaysApply: parsed.alwaysApply,
-        },
+        provider: GRAFT_PROVIDER_NAME,
+        source: entry.sourceType || 'graft',
+        resourceBase,
+        rank: GRAFT_PROVIDER_RANK,
+        locator: { path: absEntry, name: effectiveName },
+        path: absEntry,
+        content: chunked.renderedBody,
+        body: chunked.renderedBody,
+        metadata,
       }
     } catch (e) {
       diagnostics.set(entry.name, {
@@ -137,46 +155,127 @@ export function createGraftSkillProvider(deps) {
     }
   }
 
-  async function list() {
+  async function list(options = {}) {
+    options?.signal?.throwIfAborted?.()
     const entries = deps.getEntries().filter((e) => !e.graduatedBundle)
     const reservedNames = typeof deps.getReservedNames === 'function' ? deps.getReservedNames() : new Set()
-    const results = []
+    const candidates = []
+    const nextPassive = []
+    const seenPaths = new Set()
+
     for (const entry of entries) {
+      options?.signal?.throwIfAborted?.()
       const rec = await loadRecord(entry, reservedNames)
-      // Keep passive .mdc rules out of ctx.skills catalog; they route via systemPrompt.context
-      if (rec && rec.metadata.archetype !== 'passive-rule') {
-        results.push(rec)
+      if (!rec) continue
+
+      if (rec.metadata.archetype === 'passive-rule') {
+        if (rec.metadata.trustTier !== 'quarantined') {
+          const cached = sectionCache.get(rec.effectiveName)
+          nextPassive.push({
+            name: rec.effectiveName,
+            globs: cached?.globs ?? [],
+            alwaysApply: Boolean(cached?.alwaysApply),
+            body: cached?.rawBody ?? rec.content,
+          })
+        }
+        continue
       }
+
+      seenPaths.add(rec.absEntry)
+      const prev = owned.get(rec.absEntry)
+      let candidate
+      if (
+        prev &&
+        prev.effectiveName === rec.effectiveName &&
+        prev.trustTier === rec.metadata.trustTier &&
+        prev.description === rec.description
+      ) {
+        candidate = prev.candidate
+        prev.record = rec
+      } else {
+        candidate = {
+          name: rec.effectiveName,
+          description: rec.description,
+          invocation: rec.invocation,
+          provider: rec.provider,
+          source: rec.source,
+          resourceBase: rec.resourceBase,
+          rank: rec.rank,
+          locator: rec.locator,
+          path: rec.path,
+          metadata: rec.metadata,
+        }
+        owned.set(rec.absEntry, {
+          candidate,
+          effectiveName: rec.effectiveName,
+          trustTier: rec.metadata.trustTier,
+          description: rec.description,
+          record: rec,
+        })
+      }
+      candidates.push(candidate)
     }
-    return results
+
+    for (const p of [...owned.keys()]) {
+      if (!seenPaths.has(p)) owned.delete(p)
+    }
+    passiveRulesCache = nextPassive
+    return candidates
   }
 
   async function listPassiveRules() {
-    const entries = deps.getEntries().filter((e) => !e.graduatedBundle)
-    const reservedNames = typeof deps.getReservedNames === 'function' ? deps.getReservedNames() : new Set()
-    const rules = []
-    for (const entry of entries) {
-      const rec = await loadRecord(entry, reservedNames)
-      if (rec && rec.metadata.archetype === 'passive-rule' && rec.metadata.trustTier !== 'quarantined') {
-        const cached = sectionCache.get(rec.name)
-        rules.push({
-          name: rec.name,
-          globs: cached?.globs ?? [],
-          alwaysApply: Boolean(cached?.alwaysApply),
-          body: cached?.rawBody ?? rec.body,
-        })
-      }
-    }
-    return rules
+    await list()
+    return [...passiveRulesCache]
   }
 
-  async function get(name) {
-    const all = await list()
-    const found = all.find((s) => s.name === name) ?? null
-    if (found && typeof deps.onActivate === 'function') {
-      deps.onActivate(found)
+  function getPassiveRulesSync() {
+    return passiveRulesCache
+  }
+
+  /**
+   * DSH 0.4.1-alpha.1 `get(candidate, options)` contract, plus string-name lookup for internal callers.
+   * Returns full loaded skill (`content` + `body` alias, `resourceBase: { kind: 'directory', path }`).
+   *
+   * @param {string | { locator?: { path?: string }, name?: string }} candidateOrName
+   * @param {{ signal?: AbortSignal }} [options]
+   */
+  async function get(candidateOrName, options = {}) {
+    options?.signal?.throwIfAborted?.()
+
+    let rec = null
+    if (candidateOrName && typeof candidateOrName === 'object') {
+      const locPath = candidateOrName?.locator?.path
+      const prev = locPath ? owned.get(locPath) : undefined
+      if (!prev || prev.candidate !== candidateOrName) return undefined
+      rec = prev.record
+    } else if (typeof candidateOrName === 'string') {
+      if (owned.size === 0) await list(options)
+      let hit = [...owned.values()].find((v) => v.effectiveName === candidateOrName)
+      if (!hit) {
+        await list(options)
+        hit = [...owned.values()].find((v) => v.effectiveName === candidateOrName)
+      }
+      rec = hit?.record ?? null
     }
-    return found
+
+    if (!rec) return typeof candidateOrName === 'object' ? undefined : null
+
+    const loaded = {
+      name: rec.effectiveName,
+      description: rec.description,
+      invocation: rec.invocation,
+      provider: rec.provider,
+      source: rec.source,
+      resourceBase: rec.resourceBase,
+      content: rec.content,
+      body: rec.body,
+      path: rec.path,
+      metadata: rec.metadata,
+    }
+    if (typeof deps.onActivate === 'function') {
+      deps.onActivate(loaded)
+    }
+    return loaded
   }
 
   function readSection(name, sectionId) {
@@ -262,6 +361,7 @@ export function createGraftSkillProvider(deps) {
     bindControl,
     list,
     listPassiveRules,
+    getPassiveRulesSync,
     get,
     readSection,
     readReference,

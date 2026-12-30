@@ -1,27 +1,32 @@
 /**
  * @module dsh-skill-graft/runtime
- * Cordis 4.3 / DSH 0.4.x lifecycle, leak-free AbortController, PTC detection,
- * and strict dual-mode tool factory aligned with @perrylink/dsh-core contracts.
+ * Cordis 4.3 lifecycle helpers, optional service injection (`ctx.inject`),
+ * structured result builders, and dual-mode (PTC + Native) tool factory
+ * enforcing DSH 0.4.1-alpha.1 strict schema & ContentBlock[] render invariants.
  */
 
-export function ok(data) {
-  return { ok: true, data }
-}
+export const MAX_TOOL_DESCRIPTION_CHARS = 200
 
-export function err(code, message, details) {
-  return details ? { ok: false, error: { code, message, details } } : { ok: false, error: { code, message } }
-}
-
+/**
+ * Guard against disposed Cordis 4.3 fibers before registering late effects or callbacks.
+ * @param {any} ctx
+ * @returns {boolean}
+ */
 export function isFiberLive(ctx) {
-  const fiber = ctx?.fiber
-  if (!fiber) return true
-  if (typeof fiber.isLive === 'boolean') return fiber.isLive
-  if (typeof fiber.isDisposed === 'boolean') return !fiber.isDisposed
-  if (typeof fiber.active === 'boolean') return fiber.active
+  if (!ctx) return true
+  if (ctx.fiber && ctx.fiber.isLive === false) return false
+  if (ctx.fiber && ctx.fiber.isDisposed === true) return false
+  if (ctx.fiber?.signal?.aborted) return false
   return true
 }
 
-export function registerSafeEffect(ctx, setup, label) {
+/**
+ * Register a named Cordis 4.3 effect if available; otherwise execute once and return disposer.
+ * @param {any} ctx
+ * @param {() => (() => void) | void} setup
+ * @param {string} label
+ */
+export function registerSafeEffect(ctx, setup, label = 'skill-graft') {
   if (!isFiberLive(ctx)) return () => {}
   if (typeof ctx?.effect === 'function') {
     return ctx.effect(setup, label)
@@ -30,83 +35,107 @@ export function registerSafeEffect(ctx, setup, label) {
   return typeof disposer === 'function' ? disposer : () => {}
 }
 
-export async function withScopedAbort(parentSignals, timeoutMs, fn) {
-  const parents = Array.isArray(parentSignals)
-    ? parentSignals.filter(Boolean)
-    : parentSignals
-      ? [parentSignals]
-      : []
+/**
+ * Mount an optional DSH service lazily via Cordis 4.3 `ctx.inject([serviceName], ...)`
+ * (preventing static `inject` startup deadlocks), with graceful fallback for lightweight mocks.
+ *
+ * @param {any} ctx
+ * @param {string} serviceName
+ * @param {(service: any, scope: any) => (() => void) | void} fn
+ */
+export function withOptionalService(ctx, serviceName, fn) {
+  if (!isFiberLive(ctx)) return () => {}
 
-  const controller = new AbortController()
-  const cleanups = []
-
-  for (const sig of parents) {
-    if (sig.aborted) {
-      controller.abort(sig.reason ?? new DOMException('Aborted', 'AbortError'))
-      break
-    }
-    const onAbort = () => {
-      if (!controller.signal.aborted) {
-        controller.abort(sig.reason ?? new DOMException('Aborted', 'AbortError'))
-      }
-    }
-    sig.addEventListener('abort', onAbort, { once: true })
-    cleanups.push(() => sig.removeEventListener('abort', onAbort))
+  if (typeof ctx?.inject === 'function') {
+    const disposer = ctx.inject([serviceName], (scope) => {
+      if (!isFiberLive(ctx) || !isFiberLive(scope)) return
+      const service = typeof scope?.get === 'function' ? scope.get(serviceName) : scope?.[serviceName]
+      if (!service) return
+      return registerSafeEffect(scope, () => fn(service, scope), `skill-graft:${serviceName}`)
+    })
+    return typeof disposer === 'function' ? disposer : () => {}
   }
 
-  let timer = null
-  if (!controller.signal.aborted && typeof timeoutMs === 'number' && timeoutMs > 0) {
-    timer = setTimeout(() => {
-      if (!controller.signal.aborted) {
-        controller.abort(new DOMException(`Operation timed out after ${timeoutMs}ms`, 'TimeoutError'))
-      }
-    }, timeoutMs)
-    if (typeof timer.unref === 'function') timer.unref()
-  }
-
-  try {
-    return await fn(controller.signal)
-  } finally {
-    if (timer !== null) clearTimeout(timer)
-    for (const cleanup of cleanups) cleanup()
-  }
+  const direct = typeof ctx?.get === 'function' ? ctx.get(serviceName) : ctx?.[serviceName]
+  if (!direct) return () => {}
+  return registerSafeEffect(ctx, () => fn(direct, ctx), `skill-graft:${serviceName}`)
 }
 
 /**
- * Detect whether the current DSH host/session exposes PTC (`run_code` root tool).
+ * Combine parent AbortSignal with a bounded timeout and clean up listeners without leaks.
+ * @template T
+ * @param {AbortSignal | undefined} parentSignal
+ * @param {number} timeoutMs
+ * @param {(signal: AbortSignal) => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+export async function withScopedAbort(parentSignal, timeoutMs, fn) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const combined = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal
+  return await fn(combined)
+}
+
+/**
+ * Detect whether the current DSH 0.4.x runtime is operating in PTC (`run_code`) mode.
  * @param {any} ctx
  * @returns {boolean}
  */
 export function isPtcMode(ctx) {
-  if (ctx?.ptcRuntime?.language === 'typescript') return true
-  const tools = ctx?.tools
-  if (!tools) return false
-  if (typeof tools.get === 'function') {
+  if (!ctx) return false
+  if (ctx.ptcRuntime || ctx.ptc) return true
+  const tools = typeof ctx.get === 'function' ? ctx.get('tools') : ctx.tools
+  if (typeof tools?.get === 'function') {
+    return Boolean(tools.get('run_code'))
+  }
+  if (typeof tools?.getAll === 'function') {
     try {
-      if (tools.get('run_code')) return true
+      return tools.getAll().some((t) => t?.name === 'run_code')
     } catch {
-      // Ignore host-specific lookup errors
+      return false
     }
   }
   return false
 }
 
 /**
- * Enforce PerryLink v4.0 strict dual-mode tool invariants:
+ * Build a structured tool result envelope compatible with `@perrylink/dsh-core/runtime/result`.
+ * @param {Record<string, unknown>} data
+ */
+export function ok(data) {
+  return { ok: true, data }
+}
+
+/**
+ * @param {string} code
+ * @param {string} message
+ * @param {Record<string, unknown>} [details]
+ */
+export function err(code, message, details = {}) {
+  return { ok: false, error: { code, message, ...details } }
+}
+
+/**
+ * Build a DSH 0.4.1-alpha.1 dual-mode tool descriptor enforcing:
  * - single-line description <= 200 chars
  * - strict parameters & output.schema (no additionalProperties: true)
- * - synchronous pure isConcurrencySafe predicate
+ * - `output.render(args, value)` returning `ContentBlock[]` (`[{ type: 'text', text }]`)
+ * - explicit `isConcurrencySafe`
+ *
+ * @param {{
+ *   name: string,
+ *   description: string,
+ *   parameters: Record<string, unknown>,
+ *   outputSchema: Record<string, unknown>,
+ *   isConcurrencySafe: (input: any) => boolean,
+ *   render: (args: any, value: any) => Array<{ type: 'text', text: string }> | string,
+ *   execute: (input: any, execCtx?: any) => Promise<any>,
+ * }} spec
  */
 export function createDualModeTool(spec) {
-  if (typeof spec?.name !== 'string' || !spec.name.trim()) {
-    throw new TypeError('createDualModeTool: name is required')
-  }
-  if (typeof spec.description !== 'string' || !spec.description.trim()) {
-    throw new TypeError(`createDualModeTool(${spec.name}): description is required`)
-  }
-  if (spec.description.includes('\n') || spec.description.length > 200) {
+  const cleanDesc = String(spec.description ?? '').replace(/\s+/g, ' ').trim()
+  if (!cleanDesc || cleanDesc.length > MAX_TOOL_DESCRIPTION_CHARS) {
     throw new RangeError(
-      `createDualModeTool(${spec.name}): description must be single-line <= 200 chars (got ${spec.description.length})`,
+      `Tool "${spec.name}" description must be 1..${MAX_TOOL_DESCRIPTION_CHARS} single-line chars (got ${cleanDesc.length})`,
     )
   }
   if (!spec.parameters || spec.parameters.additionalProperties === true) {
@@ -118,14 +147,17 @@ export function createDualModeTool(spec) {
 
   return {
     name: spec.name,
-    description: spec.description,
+    description: cleanDesc,
     parameters: spec.parameters,
     output: {
       schema: spec.outputSchema,
-      render: typeof spec.render === 'function' ? spec.render : (data) => JSON.stringify(data),
+      render(args, value) {
+        const rendered = spec.render(args, value)
+        if (Array.isArray(rendered)) return rendered
+        return [{ type: 'text', text: String(rendered ?? '') }]
+      },
     },
-    isConcurrencySafe: typeof spec.isConcurrencySafe === 'function' ? spec.isConcurrencySafe : () => false,
-    ...(spec.deferLoading ? { deferLoading: true } : {}),
+    isConcurrencySafe: spec.isConcurrencySafe,
     execute: spec.execute,
   }
 }

@@ -1,9 +1,12 @@
 /**
  * @module dsh-skill-graft/provider/passive-rules
  * LEV-6 conditional passive rule router for Cursor `.cursor/rules/*.mdc` files.
- * Keeps passive rules out of `ctx.skills` catalog and injects them via `systemPrompt.context`
- * or `agent/pre-step` only when `alwaysApply` is true or touched files match `globs`.
+ * Keeps passive rules out of `ctx.skills` catalog and injects them synchronously
+ * via DSH 0.4.1-alpha.1 `systemPrompt.context({ name, order, text })`.
  */
+
+export const PASSIVE_RULES_CONTEXT_NAME = 'perrylink-skill-graft:passive-rules'
+export const PASSIVE_RULES_CONTEXT_ORDER = 130
 
 function globToRegex(glob) {
   const escaped = String(glob ?? '')
@@ -57,47 +60,30 @@ export function formatPassiveRulesContext(matchedRules) {
 }
 
 /**
- * Wire passive `.mdc` rules into DSH `ctx.systemPrompt.context` or `ctx.on('agent/pre-step', ...)`.
- * Does NOT require `system-prompt:write` — uses append-only contextual injection.
+ * Wire passive `.mdc` rules into DSH 0.4.1-alpha.1 `systemPrompt.context({ name, order, text })`.
+ * `text(assemble)` is strictly synchronous per DSH host contract.
  *
- * @param {any} ctx
- * @param {() => Promise<Array<{ name: string, globs: string[], alwaysApply: boolean, body: string }>> | Array<{ name: string, globs: string[], alwaysApply: boolean, body: string }>} getPassiveRules
+ * @param {any} systemPrompt DSH `systemPrompt` service
+ * @param {() => Array<{ name: string, globs: string[], alwaysApply: boolean, body: string }>} getPassiveRulesSync
  */
-export function registerPassiveRuleHook(ctx, getPassiveRules) {
-  const disposers = []
+export function registerPassiveRuleHook(systemPrompt, getPassiveRulesSync) {
+  if (typeof systemPrompt?.context !== 'function') return () => {}
 
-  async function resolveContext(event) {
-    const touchedFiles = Array.isArray(event?.touchedFiles)
-      ? event.touchedFiles
-      : Array.isArray(event?.files)
-        ? event.files
-        : []
-    const rules = await getPassiveRules()
-    const matched = selectPassiveRulesForFiles(rules, touchedFiles)
-    return formatPassiveRulesContext(matched)
-  }
+  const disposer = systemPrompt.context({
+    name: PASSIVE_RULES_CONTEXT_NAME,
+    order: PASSIVE_RULES_CONTEXT_ORDER,
+    text: (assemble) => {
+      const touchedFiles = Array.isArray(assemble?.touchedFiles)
+        ? assemble.touchedFiles
+        : Array.isArray(assemble?.files)
+          ? assemble.files
+          : []
+      const rules = getPassiveRulesSync()
+      const matched = selectPassiveRulesForFiles(rules, touchedFiles)
+      const rendered = formatPassiveRulesContext(matched)
+      return rendered || undefined
+    },
+  })
 
-  if (typeof ctx?.systemPrompt?.context === 'function') {
-    const d = ctx.systemPrompt.context('perrylink-skill-graft:passive-rules', (event) => resolveContext(event))
-    if (typeof d === 'function') disposers.push(d)
-  } else if (typeof ctx?.on === 'function') {
-    const d = ctx.on('agent/pre-step', async (event) => {
-      const text = await resolveContext(event)
-      if (text && Array.isArray(event?.contextSegments)) {
-        event.contextSegments.push(text)
-      }
-      return text || undefined
-    })
-    if (typeof d === 'function') disposers.push(d)
-  }
-
-  return () => {
-    for (const d of disposers) {
-      try {
-        d()
-      } catch {
-        // Isolate disposal errors
-      }
-    }
-  }
+  return typeof disposer === 'function' ? disposer : () => {}
 }

@@ -1,12 +1,19 @@
 /**
  * @module dsh-skill-graft
- * DSH 0.4.x native external Skill graft runtime, security gate, dual-mode PTC tools,
- * hard ctx.tools.guard(), ctx.sessionProjections, passive .mdc rule hook,
- * isolated fork runner, LEV-7 background Jobs, and native graduation engine.
+ * DSH 0.4.1-alpha.1 native external Skill graft runtime, security gate, dual-mode PTC tools,
+ * monotonic ctx.tools.guard(), passive .mdc systemPrompt.context, isolated fork runner,
+ * LEV-7 background Jobs, and native graduation engine.
  */
 
 import path from 'node:path'
-import { isFiberLive, registerSafeEffect, createDualModeTool, ok, err } from './runtime.mjs'
+import {
+  isFiberLive,
+  registerSafeEffect,
+  withOptionalService,
+  createDualModeTool,
+  ok,
+  err,
+} from './runtime.mjs'
 import { createVolatileConfig } from './config.mjs'
 import { computeSkillFolderHash, readLockfile, writeLockfile } from './lockfile/hasher.mjs'
 import {
@@ -37,21 +44,8 @@ import {
 } from './importers/remote.mjs'
 
 export const name = 'perrylink-skill-graft'
-export const inject = {
-  optional: [
-    'skills',
-    'tools',
-    'commands',
-    'workingDirectory',
-    'sessionProjections',
-    'systemPrompt',
-    'userQuestions',
-    'credentials',
-    'subprocess',
-    'jobs',
-    'agents',
-  ],
-}
+// Cordis 4.3 requires a string array; all optional host services mount lazily via ctx.inject([name], ...).
+export const inject = []
 
 export function buildGraftTools(service, ctx) {
   const graftSearch = createDualModeTool({
@@ -90,7 +84,7 @@ export function buildGraftTools(service, ctx) {
       },
     },
     isConcurrencySafe: () => true,
-    render: (res) => `Found ${res.count} grafted skill(s).`,
+    render: (_args, res) => [{ type: 'text', text: `Found ${res.count} grafted skill(s).` }],
     async execute(input) {
       const q = String(input?.query ?? '').trim().toLowerCase()
       const includeQ = Boolean(input?.includeQuarantined)
@@ -136,7 +130,12 @@ export function buildGraftTools(service, ctx) {
       },
     },
     isConcurrencySafe: () => true,
-    render: (res) => (res.ok ? `Section ${res.sectionId}: ${res.title} (${res.chars} chars)` : 'Section or reference not found'),
+    render: (_args, res) => [
+      {
+        type: 'text',
+        text: res.ok ? `Section ${res.sectionId}: ${res.title} (${res.chars} chars)` : 'Section or reference not found',
+      },
+    ],
     async execute(input) {
       service.recordUsage(input.name, 'invoke')
       if (typeof input.referencePath === 'string' && input.referencePath.trim()) {
@@ -187,7 +186,12 @@ export function buildGraftTools(service, ctx) {
       },
     },
     isConcurrencySafe: () => true,
-    render: (res) => `Audit: ${res.securityGrade} (tier=${res.recommendedTier}, errors=${res.errorCount}, warns=${res.warningCount})`,
+    render: (_args, res) => [
+      {
+        type: 'text',
+        text: `Audit: ${res.securityGrade} (tier=${res.recommendedTier}, errors=${res.errorCount}, warns=${res.warningCount})`,
+      },
+    ],
     async execute(input) {
       const audit = await auditSkillDirectory(input.skillDir, { sourceType: input.sourceType })
       let computedHash = ''
@@ -235,19 +239,26 @@ export function buildGraftTools(service, ctx) {
       },
     },
     isConcurrencySafe: () => false,
-    render: (res) =>
-      res.code === 'JOB_STARTED'
-        ? `Script started in background job ${res.jobId}`
-        : res.ok
-          ? `Script OK (exit ${res.exitCode})`
-          : `Script failed (${res.code}): ${res.stderr.slice(0, 120)}`,
-    async execute(input) {
+    render: (_args, res) => [
+      {
+        type: 'text',
+        text:
+          res.code === 'JOB_STARTED'
+            ? `Script started in background job ${res.jobId}`
+            : res.ok
+              ? `Script OK (exit ${res.exitCode})`
+              : `Script failed (${res.code}): ${String(res.stderr ?? '').slice(0, 120)}`,
+      },
+    ],
+    async execute(input, execCtx) {
       const entry = service.getEntry(input.skill)
       if (!entry) {
         return { ok: false, code: 'NOT_FOUND', stdout: '', stderr: `Skill "${input.skill}" not registered.`, exitCode: -1 }
       }
       service.recordUsage(input.skill, 'script')
       return await runGraftedScript(ctx, entry, input, {
+        agent: execCtx?.agent,
+        signal: execCtx?.signal,
         async onApprove(canonicalRel, fileSha256) {
           await service.recordScriptApproval(input.skill, canonicalRel, fileSha256)
         },
@@ -281,7 +292,12 @@ export function buildGraftTools(service, ctx) {
       },
     },
     isConcurrencySafe: () => true,
-    render: (res) => `Forked "${res.skill}" (${res.mode}): ${res.summary.slice(0, 140)}`,
+    render: (_args, res) => [
+      {
+        type: 'text',
+        text: `Forked "${res.skill}" (${res.mode}): ${String(res.summary ?? '').slice(0, 140)}`,
+      },
+    ],
     async execute(input) {
       const skill = await service.get(input.skill)
       if (!skill) {
@@ -296,7 +312,7 @@ export function buildGraftTools(service, ctx) {
 }
 
 /**
- * Cordis 4.3 plugin entry point.
+ * Cordis 4.3 / DSH 0.4.1-alpha.1 plugin entry point.
  * @param {any} ctx
  * @param {{ entries?: any[], lockfilePath?: string, storeRoot?: string, dshHome?: string, autoHydrate?: boolean, volatileConfig?: Record<string, unknown> }} [config]
  */
@@ -332,11 +348,15 @@ export function apply(ctx, config = {}) {
     },
     getReservedNames: () => {
       const reserved = new Set()
-      if (typeof ctx?.skills?.list === 'function') {
+      const skillsSvc = typeof ctx?.get === 'function' ? ctx.get('skills') : ctx?.skills
+      if (typeof skillsSvc?.list === 'function') {
         try {
-          for (const s of ctx.skills.list()) {
-            if (s?.metadata?.provider !== 'perrylink-skill-graft' && s?.name) {
-              reserved.add(s.name)
+          const listed = skillsSvc.list()
+          if (Array.isArray(listed)) {
+            for (const s of listed) {
+              if (s?.metadata?.provider !== 'perrylink-skill-graft' && s?.provider !== 'perrylink-skill-graft' && s?.name) {
+                reserved.add(s.name)
+              }
             }
           }
         } catch {
@@ -351,9 +371,10 @@ export function apply(ctx, config = {}) {
   const service = {
     config: vConfig,
     telemetry,
-    list: () => provider.list(),
+    list: (opts) => provider.list(opts),
     listPassiveRules: () => provider.listPassiveRules(),
-    get: (skillName) => provider.get(skillName),
+    getPassiveRulesSync: () => provider.getPassiveRulesSync(),
+    get: (candidateOrName, opts) => provider.get(candidateOrName, opts),
     getEntry: (skillName) => effectiveEntries().find((e) => e.name === skillName) ?? null,
     readSection: (skillName, sectionId) => provider.readSection(skillName, sectionId),
     readReference: (skillName, refPath) => provider.readReference(skillName, refPath),
@@ -370,6 +391,7 @@ export function apply(ctx, config = {}) {
         }
       }
       entries = [...byName.values()]
+      await provider.list().catch(() => {})
       provider.scheduleInvalidate()
       return ok({ hydrated: loaded.length, total: entries.length })
     },
@@ -403,6 +425,7 @@ export function apply(ctx, config = {}) {
             },
           ]
         }
+        await provider.list().catch(() => {})
         provider.scheduleInvalidate()
       }
       return res
@@ -479,45 +502,12 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  // Core lifecycle & volatile config subscription
   registerSafeEffect(
     ctx,
     () => {
-      const disposers = [() => provider.dispose()]
-      disposers.push(vConfig.subscribe(() => provider.scheduleInvalidate()))
+      const unsub = vConfig.subscribe(() => provider.scheduleInvalidate())
 
-      const guard = createSkillToolGuard(ctx, () => activeDenyMap)
-      disposers.push(() => guard.dispose())
-
-      // LEV-6: mount passive .mdc rules into systemPrompt.context / agent/pre-step
-      disposers.push(registerPassiveRuleHook(ctx, () => provider.listPassiveRules()))
-
-      if (typeof ctx?.sessionProjections?.register === 'function') {
-        const d = ctx.sessionProjections.register(createGraftSessionProjection())
-        if (typeof d === 'function') disposers.push(d)
-      }
-
-      if (typeof ctx?.skills?.registerProvider === 'function') {
-        const d = ctx.skills.registerProvider((control) => provider.bindControl(control))
-        if (typeof d === 'function') disposers.push(d)
-      }
-
-      if (typeof ctx?.tools?.register === 'function') {
-        for (const tool of buildGraftTools(service, ctx)) {
-          const d = ctx.tools.register(tool)
-          if (typeof d === 'function') disposers.push(d)
-        }
-      }
-
-      if (typeof ctx?.commands?.register === 'function') {
-        const d = ctx.commands.register({
-          name: 'graft',
-          description: 'Manage grafted external skills (add, list, audit, trust, remove, graduate).',
-          execute: (args) => handleGraftCommand(service, args),
-        })
-        if (typeof d === 'function') disposers.push(d)
-      }
-
-      // Startup auto-hydration from lockfile (guarded by Cordis 4.3 fiber liveness)
       if (config.lockfilePath && config.autoHydrate !== false) {
         Promise.resolve()
           .then(async () => {
@@ -530,17 +520,78 @@ export function apply(ctx, config = {}) {
       }
 
       return () => {
-        for (const d of disposers) {
-          try {
-            d()
-          } catch {
-            // Isolate cleanup failures
-          }
-        }
+        unsub()
+        provider.dispose()
       }
     },
     'skill-graft:core',
   )
+
+  // Optional host services mounted lazily via Cordis 4.3 ctx.inject([name], ...)
+  withOptionalService(ctx, 'skills', (skills) => {
+    if (typeof skills.registerProvider !== 'function') return
+    return skills.registerProvider((control) => provider.bindControl(control))
+  })
+
+  withOptionalService(ctx, 'tools', (tools) => {
+    const disposers = []
+    const guard = createSkillToolGuard(tools, () => activeDenyMap)
+    disposers.push(() => guard.dispose())
+
+    if (typeof tools.register === 'function') {
+      for (const tool of buildGraftTools(service, ctx)) {
+        const d = tools.register(tool)
+        if (typeof d === 'function') disposers.push(d)
+      }
+    }
+
+    return () => {
+      for (const d of disposers) {
+        try {
+          d()
+        } catch {
+          // Isolate cleanup errors
+        }
+      }
+    }
+  })
+
+  withOptionalService(ctx, 'commands', (commands) => {
+    if (typeof commands.register !== 'function') return
+    return commands.register({
+      name: 'graft',
+      description: 'Manage grafted external skills (add, list, audit, trust, remove, graduate).',
+      handler: async (invocation) => {
+        try {
+          const rawArgs =
+            typeof invocation === 'string'
+              ? invocation
+              : (invocation?.args ?? invocation?.rawArgs ?? invocation?.input ?? '')
+          const text = await handleGraftCommand(service, rawArgs)
+          const isError = typeof text === 'string' && (text.startsWith('Error:') || text.startsWith('Add failed'))
+          return { kind: isError ? 'error' : 'success', text: String(text ?? '') }
+        } catch (e) {
+          return { kind: 'error', text: `graft failed: ${e instanceof Error ? e.message : String(e)}` }
+        }
+      },
+    })
+  })
+
+  withOptionalService(ctx, 'systemPrompt', (systemPrompt) => {
+    return registerPassiveRuleHook(systemPrompt, () => provider.getPassiveRulesSync())
+  })
+
+  withOptionalService(ctx, 'sessionProjections', (sessionProjections) => {
+    if (typeof sessionProjections.register !== 'function') return
+    try {
+      const proj = createGraftSessionProjection()
+      if (proj.stateSchema) {
+        return sessionProjections.register(proj)
+      }
+    } catch {
+      // Zero-dep projection stays available in-memory without failing host activation
+    }
+  })
 
   return service
 }

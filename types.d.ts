@@ -1,19 +1,5 @@
 export const name: 'perrylink-skill-graft'
-export const inject: {
-  readonly optional: readonly [
-    'skills',
-    'tools',
-    'commands',
-    'workingDirectory',
-    'sessionProjections',
-    'systemPrompt',
-    'userQuestions',
-    'credentials',
-    'subprocess',
-    'jobs',
-    'agents',
-  ]
-}
+export const inject: readonly string[]
 
 export interface GraftSkillEntry {
   name: string
