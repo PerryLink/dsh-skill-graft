@@ -4,6 +4,15 @@ All notable changes to `dsh-skill-graft` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows Git subprocess compatibility (`buildGitEnv`)**: Set `GIT_CONFIG_GLOBAL` to an empty string on `win32` (preventing Git for Windows `EINVAL` on `\\.\nul`) and preserve non-credentialed proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/`ALL_PROXY` without `@`) while continuing to scrub secrets.
+- **ClawHub API v1 live resolution & transient retry (`importFromClawHub`)**: Resolve canonical `/api/v1/skills/{slug}` (with 404 fallback to legacy `{owner}/{slug}`), fetch `SKILL.md` via `/file?path=SKILL.md` when not inline, send explicit `User-Agent`/`Accept` headers, and retry transient TLS/socket/429/5xx errors (`ECONNRESET`, `ETIMEDOUT`, `UND_ERR_CONNECT_TIMEOUT`) with abort-aware backoff.
+- **Monorepo root + nested sub-skill discovery (`discoverNestedSkills`)**: Continue descending child directories when `SKILL.md` exists at repo root (`depth === 0`) so monorepo root docs do not shadow nested sub-skills, while still stopping recursion inside `depth >= 1` skill directories.
+- **Same-repo multi-harness duplicate resolution & Windows cleanup resilience (`remote.mjs`)**: Added `admitDiscoveredBatch` to score and select the richest safe copy (preferring `references/`, `scripts/`, higher file count, and canonical paths) when a repository mirrors the same skill name across multiple agent directories, preventing sparser mirrors from overwriting richer lockfile entries; added `maxRetries: 5, retryDelay: 200` on temporary staging directory cleanup to handle Windows `.git\shallow.lock` `EBUSY`.
+
 ## [0.2.2] - 2026-12-30
 
 ### Fixed
