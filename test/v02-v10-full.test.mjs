@@ -1201,10 +1201,160 @@ test('buildGitEnv preserves Windows SSL/temp essentials while scrubbing host sec
     'win32',
   )
   assert.equal(winEnv.GIT_CONFIG_NOSYSTEM, '1')
+  assert.equal(winEnv.GIT_CONFIG_GLOBAL, '')
   assert.equal(winEnv.GIT_TERMINAL_PROMPT, '0')
   assert.equal(winEnv.SystemRoot, 'C:\\Windows')
   assert.equal(winEnv.TEMP, 'C:\\Temp')
   assert.equal(winEnv.DSH_API_KEY, undefined)
   assert.equal(winEnv.GITHUB_TOKEN, undefined)
   assert.equal(winEnv.OPENAI_API_KEY, undefined)
+
+  // Non-credentialed proxy vars are preserved while credentialed proxy values are scrubbed
+  const proxyEnv = buildGitEnv(
+    {
+      PATH: 'C:\\Program Files\\Git\\cmd',
+      HTTPS_PROXY: '127.0.0.1:7890',
+      HTTP_PROXY: 'user:secret@127.0.0.1:8080',
+    },
+    'win32',
+  )
+  assert.equal(proxyEnv.HTTPS_PROXY, '127.0.0.1:7890')
+  assert.equal(proxyEnv.HTTP_PROXY, undefined)
+})
+
+test('importFromClawHub resolves canonical /api/v1/skills/{slug} and fetches SKILL.md via /file endpoint', async () => {
+  await withTempDir(async (dir) => {
+    const storeRoot = path.join(dir, 'store')
+    const lockPath = path.join(dir, 'dsh-skills-lock.json')
+    const requestedUrls = []
+    const mockFetch = async (url) => {
+      requestedUrls.push(url)
+      if (url.endsWith('/api/v1/skills/demo-skill')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              skill: { slug: 'demo-skill', displayName: 'Demo Skill' },
+              latestVersion: { version: '1.2.3' },
+            }
+          },
+        }
+      }
+      if (url.includes('/api/v1/skills/demo-skill/file?path=SKILL.md&version=1.2.3')) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return '---\nname: demo-skill\ndescription: ClawHub v1 live format skill\n---\nFollow instructions.'
+          },
+        }
+      }
+      return { ok: false, status: 404, async json() { return {} }, async text() { return '' } }
+    }
+
+    const res = await importFromClawHub('clawhub:@someone/demo-skill', {
+      fetchImpl: mockFetch,
+      storeRoot,
+      lockfilePath: lockPath,
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.admitted.length, 1)
+    assert.equal(res.admitted[0].name, 'demo-skill')
+    assert.equal(res.admitted[0].record.trustTier, 'quarantined')
+    assert.equal(res.admitted[0].record.commit, '1.2.3')
+    assert.equal(requestedUrls.length, 2)
+  })
+})
+
+test('discoverNestedSkills finds nested sub-skills even when repo root has SKILL.md, while stopping inside depth>=1 skills', async () => {
+  await withTempDir(async (tmp) => {
+    const repoRoot = path.join(tmp, 'mono-repo')
+    const subA = path.join(repoRoot, 'skills', 'alpha')
+    const subANested = path.join(subA, 'nested-should-not-recurse')
+    const subB = path.join(repoRoot, 'beta')
+    await mkdir(subANested, { recursive: true })
+    await mkdir(subB, { recursive: true })
+
+    await writeFile(path.join(repoRoot, 'SKILL.md'), '---\nname: root-meta\ndescription: Root overview\n---\nOverview.\n')
+    await writeFile(path.join(subA, 'SKILL.md'), '---\nname: alpha\ndescription: Alpha skill\n---\nDo alpha.\n')
+    await writeFile(path.join(subANested, 'SKILL.md'), '---\nname: nested\ndescription: Inner\n---\nInner.\n')
+    await writeFile(path.join(subB, 'SKILL.md'), '---\nname: beta\ndescription: Beta skill\n---\nDo beta.\n')
+
+    const found = await discoverNestedSkills(repoRoot)
+    const rels = found.map((d) => path.relative(repoRoot, d.skillDir).replace(/\\/g, '/') || '.').sort()
+    assert.deepEqual(rels, ['.', 'beta', 'skills/alpha'])
+  })
+})
+
+test('importFromSource deduplicates same-name multi-harness copies by preferring the richest bundle with references/', async () => {
+  await withTempDir(async (tmp) => {
+    const repoRoot = path.join(tmp, 'multi-harness-repo')
+    const richDir = path.join(repoRoot, '.claude', 'skills', 'plan-files')
+    const sparseDir = path.join(repoRoot, '.windsurf', 'skills', 'plan-files')
+    const storeRoot = path.join(tmp, 'store')
+    const lockPath = path.join(tmp, 'dsh-skills-lock.json')
+    await mkdir(path.join(richDir, 'references'), { recursive: true })
+    await mkdir(sparseDir, { recursive: true })
+
+    await writeFile(path.join(richDir, 'SKILL.md'), '---\nname: plan-files\ndescription: Rich copy\n---\nUse references/examples.md.\n')
+    await writeFile(path.join(richDir, 'references', 'examples.md'), '# Examples\nSample workflow.\n')
+    await writeFile(path.join(sparseDir, 'SKILL.md'), '---\nname: plan-files\ndescription: Sparse mirror\n---\nMinimal mirror.\n')
+
+    const res = await importFromSource(`local:${repoRoot}`, { storeRoot, lockfilePath: lockPath })
+    assert.equal(res.ok, true)
+    assert.equal(res.admitted.length, 1)
+    assert.equal(res.deduplicatedCount, 1)
+    assert.equal(res.admitted[0].name, 'plan-files')
+
+    const svc = apply({}, { storeRoot, lockfilePath: lockPath, autoHydrate: false })
+    await svc.hydrateFromLock(lockPath)
+    const ref = await svc.readReference('plan-files', 'references/examples.md')
+    assert.equal(ref.ok, true)
+    assert.match(ref.content, /Sample workflow/)
+  })
+})
+
+test('importFromClawHub retries transient ECONNRESET TLS errors before admitting quarantined skill', async () => {
+  await withTempDir(async (tmp) => {
+    const storeRoot = path.join(tmp, 'store')
+    const lockPath = path.join(tmp, 'dsh-skills-lock.json')
+    let attempts = 0
+    const flakyFetch = async (url) => {
+      attempts++
+      if (attempts === 1) {
+        const err = new TypeError('fetch failed')
+        err.cause = Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), {
+          code: 'ECONNRESET',
+        })
+        throw err
+      }
+      if (url.includes('/api/v1/skills/retry-demo/file')) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return '---\nname: retry-demo\ndescription: Recovered after TLS reset\n---\nBody.'
+          },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { skill: { slug: 'retry-demo' }, latestVersion: { version: '1.0.0' } }
+        },
+      }
+    }
+
+    const res = await importFromClawHub('clawhub:@demo/retry-demo', {
+      fetchImpl: flakyFetch,
+      storeRoot,
+      lockfilePath: lockPath,
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.admitted.length, 1)
+    assert.equal(res.admitted[0].record.trustTier, 'quarantined')
+    assert.equal(attempts, 3)
+  })
 })

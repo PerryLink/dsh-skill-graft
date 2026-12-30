@@ -49,7 +49,27 @@ import { runGraftedScript } from './runner/script-runner.mjs'
 import { runForkedGraftSkill } from './fork/fork-runner.mjs'
 import { createSkillTelemetry, graduateSkillToNativeBundle } from './graduate/graduator.mjs'
 import { handleGraftCommand, tokenizeCommandArgs } from './commands.mjs'
-import { discoverNestedSkills, discoverCursorRules, inspectClaudePluginBundle, scanLocalAgentRoots } from './importers/local-agents.mjs'
+import {
+  discoverNestedSkills,
+  discoverCursorRules,
+  discoverTraeRules,
+  discoverWindsurfRules,
+  inspectClaudePluginBundle,
+  scanLocalAgentRoots,
+} from './importers/local-agents.mjs'
+import {
+  isMcpSkillResource,
+  discoverMcpSkills,
+  fetchMcpSkillDocument,
+  materializeMcpSkillToStore,
+} from './importers/mcp-skills.mjs'
+import {
+  parseGeminiExtensionManifest,
+  parsePiPackageManifest,
+  deduplicateRulesSemantically,
+} from './importers/external-manifests.mjs'
+import { DROPPED_FIELD_SEVERITY, DROPPED_FIELD_HINTS } from './normalizer/frontmatter.mjs'
+import { lintSkillRuntimeCompatibility } from './normalizer/ptc-adapter.mjs'
 import {
   parseSourceSpecifier,
   buildGitEnv,
@@ -667,6 +687,43 @@ export function apply(ctx, config = {}) {
       }
       return res
     },
+    async importMcpSkill(uri, opts = {}) {
+      const mcpClient = opts.mcpClient ?? config.mcpClient ?? (typeof ctx?.get === 'function' ? ctx.get('mcp') : ctx?.mcp)
+      if (!mcpClient) {
+        return err('MCP_CLIENT_UNAVAILABLE', 'No MCP client configured on ctx.mcp or options.mcpClient.')
+      }
+      const res = await materializeMcpSkillToStore(mcpClient, uri, {
+        storeRoot: config.storeRoot,
+        lockfilePath: effectiveLockfilePath ?? undefined,
+        dshHome: config.dshHome,
+        ...opts,
+      })
+      if (res.ok && Array.isArray(res.admitted)) {
+        for (const item of res.admitted) {
+          const rec = item.record
+          entries = [
+            ...entries.filter((e) => e.name !== item.name),
+            {
+              name: item.name,
+              source: rec.source,
+              sourceType: rec.sourceType,
+              skillDir: rec.skillDir,
+              entryFile: rec.entryFile,
+              trustTier: rec.trustTier,
+              archetype: rec.archetype,
+              hasScripts: rec.hasScripts,
+              hasMcp: rec.hasMcp,
+              approvedScripts: { ...(rec.approvedScripts ?? {}) },
+              credentialRefs: [...(rec.credentialRefs ?? [])],
+              graduatedBundle: rec.graduatedBundle ?? null,
+            },
+          ]
+        }
+        await provider.list().catch(() => {})
+        provider.scheduleInvalidate()
+      }
+      return res
+    },
     async setTrustTier(skillName, tier) {
       vConfig.setTrustTier(skillName, tier)
       const target = entries.find((e) => e.name === skillName)
@@ -752,6 +809,8 @@ export function apply(ctx, config = {}) {
         disallowedTools: rec?.metadata?.disallowedTools ?? [],
         approvedScripts: entry.approvedScripts ?? {},
         droppedFields: rec?.metadata?.droppedFields ?? [],
+        droppedFieldDetails: rec?.metadata?.droppedFieldDetails ?? [],
+        runtimeLint: rec?.metadata?.runtimeLint ?? null,
         telemetry: telemetry.statsFor(skillName),
         diagnostic: diag,
       })
@@ -1001,8 +1060,20 @@ export {
   tokenizeCommandArgs,
   discoverNestedSkills,
   discoverCursorRules,
+  discoverTraeRules,
+  discoverWindsurfRules,
   inspectClaudePluginBundle,
+  parseGeminiExtensionManifest,
+  parsePiPackageManifest,
+  deduplicateRulesSemantically,
   scanLocalAgentRoots,
+  isMcpSkillResource,
+  discoverMcpSkills,
+  fetchMcpSkillDocument,
+  materializeMcpSkillToStore,
+  DROPPED_FIELD_SEVERITY,
+  DROPPED_FIELD_HINTS,
+  lintSkillRuntimeCompatibility,
   parseSourceSpecifier,
   importFromGitHub,
   importFromSkillsSh,

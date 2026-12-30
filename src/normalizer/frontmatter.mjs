@@ -16,6 +16,30 @@ const DROPPED_HOST_FIELDS = new Set([
   'allowedTools',
 ])
 
+export const DROPPED_FIELD_SEVERITY = Object.freeze({
+  hooks: 'critical',
+  monitors: 'critical',
+  bin: 'critical',
+  workflows: 'critical',
+  'allowed-tools': 'warning',
+  allowedTools: 'warning',
+  lspServers: 'warning',
+  model: 'info',
+  effort: 'info',
+})
+
+export const DROPPED_FIELD_HINTS = Object.freeze({
+  hooks: 'Host hooks are not executed by dsh-skill-graft; compile via dsh-agent-bridge / dsh-permission-rules.',
+  monitors: 'Background monitors are host-specific and omitted during static grafting.',
+  bin: 'Bundled host binaries are excluded for supply-chain safety; port to sandboxed scripts/ or native plugin.',
+  workflows: 'Host workflow orchestration is omitted; invoke steps explicitly in DSH.',
+  'allowed-tools': 'Tool allowlists are advisory in external hosts; enforce restrictions via dsh-permission-rules.',
+  allowedTools: 'Tool allowlists are advisory in external hosts; enforce restrictions via dsh-permission-rules.',
+  lspServers: 'LSP server mappings are omitted by skill graft; configure via dsh-lsp or dsh-desk-migrate Doctor.',
+  model: 'Host model preference is ignored; DSH uses the active session model.',
+  effort: 'Host reasoning effort hint is ignored; DSH uses the active session setting.',
+})
+
 export function toKebabCase(raw, fallback = 'unnamed-skill') {
   const cleaned = String(raw ?? '')
     .trim()
@@ -150,9 +174,15 @@ export function parseSkillDocument(rawMarkdown, options = {}) {
   const modelInvocable = !disableModel
 
   const droppedFields = []
+  const droppedFieldDetails = []
   for (const key of Object.keys(fields)) {
     if (DROPPED_HOST_FIELDS.has(key)) {
       droppedFields.push(key)
+      droppedFieldDetails.push({
+        field: key,
+        severity: DROPPED_FIELD_SEVERITY[key] || 'info',
+        hint: DROPPED_FIELD_HINTS[key] || 'Host-specific field omitted during grafting.',
+      })
     }
   }
 
@@ -173,6 +203,7 @@ export function parseSkillDocument(rawMarkdown, options = {}) {
     agentHint: fields.agent || null,
     disallowedTools,
     droppedFields,
+    droppedFieldDetails,
     rawFields: fields,
     isMdc: Boolean(options.isMdc),
   }

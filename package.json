@@ -1,6 +1,6 @@
 {
   "name": "dsh-skill-graft",
-  "version": "0.2.2",
+  "version": "0.4.0",
   "description": "DSH 0.4.x native runtime to safely graft external Agent Skills (SKILL.md, skills.sh, ClawHub, Claude/Cursor) with PTC adaptation, section chunking, supply-chain security gates, and native plugin graduation.",
   "license": "Apache-2.0",
   "author": "PerryLink",

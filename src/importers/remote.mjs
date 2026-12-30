@@ -9,12 +9,13 @@
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, stat, readFile, readdir, access } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { withScopedAbort } from '../runtime.mjs'
 import { discoverNestedSkills, discoverCursorRules, discoverMdcFiles } from './local-agents.mjs'
 import { admitSkillToStore } from '../lockfile/store.mjs'
+import { parseSkillDocument } from '../normalizer/frontmatter.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -44,6 +45,150 @@ function validateGitHubDescriptor(owner, repo, ref, subpath) {
   return { owner, repo, ref, subpath: safeSubpath }
 }
 
+const TRANSIENT_NET_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+const TRANSIENT_HTTP_STATUS = new Set([429, 502, 503, 504])
+
+function isTransientFetchError(err) {
+  const code = String(err?.cause?.code || err?.code || '')
+  if (TRANSIENT_NET_CODES.has(code)) return true
+  const msg = `${err?.message || ''} ${err?.cause?.message || ''}`
+  return /ECONNRESET|socket disconnected|TLS connection|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT/i.test(msg)
+}
+
+async function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return
+  await new Promise((resolve) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(t)
+      resolve()
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+async function fetchWithTransientRetry(fetchFn, url, init = {}, maxAttempts = 3) {
+  let lastErr = null
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (init?.signal?.aborted) throw init.signal.reason || new Error('Aborted')
+    try {
+      const resp = await fetchFn(url, init)
+      if (!TRANSIENT_HTTP_STATUS.has(resp.status) || attempt === maxAttempts) {
+        return resp
+      }
+      await sleepAbortable(400 * attempt, init?.signal)
+    } catch (err) {
+      lastErr = err
+      if (init?.signal?.aborted || !isTransientFetchError(err) || attempt === maxAttempts) {
+        throw err
+      }
+      await sleepAbortable(400 * attempt, init?.signal)
+    }
+  }
+  throw lastErr || new Error(`Failed to fetch ${url}`)
+}
+
+async function dirExists(p) {
+  try {
+    await access(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function resolveDiscoveredKey(item) {
+  const entryFile = item.entryFile || 'SKILL.md'
+  const isMdc = entryFile.toLowerCase().endsWith('.mdc')
+  const fallbackName = isMdc ? path.basename(entryFile).replace(/\.mdc$/i, '') : path.basename(item.skillDir)
+  try {
+    const raw = await readFile(path.join(item.skillDir, entryFile), 'utf8')
+    const parsed = parseSkillDocument(raw, { fallbackName, isMdc })
+    return `${isMdc ? 'mdc' : 'skill'}:${String(parsed.name || fallbackName).toLowerCase()}`
+  } catch {
+    return `${isMdc ? 'mdc' : 'skill'}:${String(item.name || fallbackName).toLowerCase()}`
+  }
+}
+
+async function scoreDuplicateCandidate(item, baseDir) {
+  let score = 0
+  if (await dirExists(path.join(item.skillDir, 'references'))) score += 1000
+  if (await dirExists(path.join(item.skillDir, 'scripts'))) score += 500
+  try {
+    const entries = await readdir(item.skillDir)
+    score += Math.min(entries.length, 200)
+  } catch {
+    // ignore
+  }
+  const rel = (path.relative(baseDir, item.skillDir).replace(/\\/g, '/') || '.').toLowerCase()
+  if (rel.startsWith('skills/') || rel.startsWith('.claude/skills/')) score += 50
+  else if (rel.startsWith('.agents/skills/')) score += 30
+  score -= Math.min(rel.length, 120) * 0.1
+  return score
+}
+
+async function admitDiscoveredBatch(discovered, ctx) {
+  const groups = new Map()
+  for (const item of discovered) {
+    const key = await resolveDiscoveredKey(item)
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(item)
+  }
+
+  const admitted = []
+  const blocked = []
+  let deduplicatedCount = 0
+
+  for (const candidates of groups.values()) {
+    let ordered = candidates
+    if (candidates.length > 1) {
+      const scored = await Promise.all(
+        candidates.map(async (item) => ({ item, score: await scoreDuplicateCandidate(item, ctx.baseDir) })),
+      )
+      scored.sort((a, b) => b.score - a.score)
+      ordered = scored.map((s) => s.item)
+    }
+
+    let won = false
+    let firstBlocked = null
+    for (const item of ordered) {
+      const res = await admitSkillToStore({
+        sourceDir: item.skillDir,
+        source: ctx.source,
+        sourceType: item.sourceType || ctx.defaultSourceType,
+        skillPath: path.relative(ctx.baseDir, item.skillDir).replace(/\\/g, '/') || '.',
+        commit: ctx.commit ?? null,
+        entryFile: item.entryFile,
+        storeRoot: ctx.storeRoot,
+        lockfilePath: ctx.lockfilePath,
+        dshHome: ctx.dshHome,
+        projectDir: ctx.projectDir,
+      })
+      if (res.ok) {
+        admitted.push(res)
+        if (candidates.length > 1) deduplicatedCount += candidates.length - 1
+        won = true
+        break
+      }
+      if (!firstBlocked) firstBlocked = { name: item.name, audit: res.audit }
+    }
+    if (!won && firstBlocked) blocked.push(firstBlocked)
+  }
+
+  return { admitted, blocked, deduplicatedCount }
+}
+
+
 /**
  * Build a minimal, secret-scrubbed environment for isolated git subprocesses.
  * Preserves Windows Schannel/WinSock/temp essentials (`SystemRoot`, `WINDIR`,
@@ -55,7 +200,8 @@ export function buildGitEnv(baseEnv = process.env, platform = process.platform) 
   const env = {
     PATH: baseEnv?.PATH || baseEnv?.Path || '',
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: os.devNull,
+    // Git for Windows rejects Node's os.devNull ("\\.\nul") with EINVAL; empty string disables global config cleanly.
+    GIT_CONFIG_GLOBAL: platform === 'win32' ? '' : os.devNull,
     GIT_TERMINAL_PROMPT: '0',
   }
   if (platform === 'win32') {
@@ -64,6 +210,13 @@ export function buildGitEnv(baseEnv = process.env, platform = process.platform) 
     }
   } else if (baseEnv?.TMPDIR) {
     env.TMPDIR = baseEnv.TMPDIR
+  }
+  // Preserve non-credentialed proxy settings so corporate/local proxies work without leaking credentials.
+  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy']) {
+    const val = baseEnv?.[key]
+    if (typeof val === 'string' && val && !val.includes('@')) {
+      env[key] = val
+    }
   }
   return env
 }
@@ -211,29 +364,20 @@ export async function importFromGitHub(rawSpec, opts = {}) {
       )
     }
 
-    const admitted = []
-    const blocked = []
+    const { admitted, blocked, deduplicatedCount } = await admitDiscoveredBatch(discovered, {
+      baseDir: cloneDir,
+      source: `${parsed.owner}/${parsed.repo}`,
+      defaultSourceType: effectiveSourceType,
+      commit,
+      storeRoot: opts.storeRoot,
+      lockfilePath: opts.lockfilePath,
+      dshHome: opts.dshHome,
+      projectDir: opts.projectDir,
+    })
 
-    for (const item of discovered) {
-      const res = await admitSkillToStore({
-        sourceDir: item.skillDir,
-        source: `${parsed.owner}/${parsed.repo}`,
-        sourceType: effectiveSourceType,
-        skillPath: path.relative(cloneDir, item.skillDir).replace(/\\/g, '/') || '.',
-        commit,
-        entryFile: item.entryFile,
-        storeRoot: opts.storeRoot,
-        lockfilePath: opts.lockfilePath,
-        dshHome: opts.dshHome,
-        projectDir: opts.projectDir,
-      })
-      if (res.ok) admitted.push(res)
-      else blocked.push({ name: item.name, audit: res.audit })
-    }
-
-    return { ok: true, commit, discoveredCount: discovered.length, admitted, blocked }
+    return { ok: true, commit, discoveredCount: discovered.length, deduplicatedCount, admitted, blocked }
   } finally {
-    await rm(stagingRoot, { recursive: true, force: true })
+    await rm(stagingRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
   }
 }
 
@@ -316,7 +460,7 @@ export async function importFromSkillsSh(rawSpec, opts = {}) {
 
     return { ok: true, discoveredCount: skillsList.length, admitted, blocked }
   } finally {
-    await rm(stagingRoot, { recursive: true, force: true })
+    await rm(stagingRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
   }
 }
 
@@ -341,35 +485,79 @@ export async function importFromClawHub(rawSpec, opts = {}) {
 
   const registryBase = String(opts.registryUrl || 'https://clawhub.ai').replace(/\/+$/, '')
   const cleanSlug = parsed.slug.replace(/^@/, '')
-  const manifestUrl = `${registryBase}/api/v1/skills/${cleanSlug}?version=${encodeURIComponent(parsed.version)}`
+  const bareSlug = cleanSlug.includes('/') ? cleanSlug.split('/').pop() : cleanSlug
+  const versionParam = parsed.version && parsed.version !== 'latest' ? `?version=${encodeURIComponent(parsed.version)}` : ''
+  const canonicalManifestUrl = `${registryBase}/api/v1/skills/${encodeURIComponent(bareSlug)}${versionParam}`
+  const legacyManifestUrl = `${registryBase}/api/v1/skills/${cleanSlug}?version=${encodeURIComponent(parsed.version)}`
 
   const stagingRoot = await mkdtemp(path.join(os.tmpdir(), 'dsh-graft-clawhub-'))
+  const reqHeaders = { 'User-Agent': 'dsh-skill-graft/0.2.0', Accept: 'application/json' }
   try {
     const manifest = await withScopedAbort(opts.signal, opts.timeoutMs ?? 30000, async (signal) => {
-      const resp = await fetchFn(manifestUrl, { signal })
-      if (!resp.ok) throw new Error(`Failed to fetch ClawHub manifest (${manifestUrl}): HTTP ${resp.status}`)
+      let resp = await fetchWithTransientRetry(fetchFn, canonicalManifestUrl, { signal, headers: reqHeaders })
+      if (!resp.ok && resp.status === 404 && cleanSlug !== bareSlug) {
+        resp = await fetchWithTransientRetry(fetchFn, legacyManifestUrl, { signal, headers: reqHeaders })
+      }
+      if (!resp.ok) throw new Error(`Failed to fetch ClawHub manifest (${canonicalManifestUrl}): HTTP ${resp.status}`)
       return resp.json()
     })
 
+    const skillMeta = manifest?.skill && typeof manifest.skill === 'object' ? manifest.skill : manifest
+    const latestVer =
+      manifest?.latestVersion?.version ||
+      manifest?.version ||
+      skillMeta?.latestVersion?.version ||
+      skillMeta?.version ||
+      parsed.version
+
     // Never execute ClawHub auto-install directives; surface them transparently
     const droppedInstallDirectives = []
-    if (manifest?.install) droppedInstallDirectives.push('install')
-    if (manifest?.postinstall) droppedInstallDirectives.push('postinstall')
-    if (manifest?.metadata?.openclaw?.install) droppedInstallDirectives.push('metadata.openclaw.install')
+    if (manifest?.install || skillMeta?.install) droppedInstallDirectives.push('install')
+    if (manifest?.postinstall || skillMeta?.postinstall) droppedInstallDirectives.push('postinstall')
+    if (manifest?.metadata?.openclaw?.install || skillMeta?.metadata?.openclaw?.install) {
+      droppedInstallDirectives.push('metadata.openclaw.install')
+    }
 
-    const skillDir = path.join(stagingRoot, sanitizeSafeRelativePath(manifest?.name || path.basename(cleanSlug)))
+    const skillDir = path.join(stagingRoot, sanitizeSafeRelativePath(skillMeta?.slug || skillMeta?.name || bareSlug))
     await mkdir(skillDir, { recursive: true })
 
+    let wroteSkillMd = false
     if (typeof manifest?.skillMd === 'string') {
       await writeFile(path.join(skillDir, 'SKILL.md'), manifest.skillMd, 'utf8')
+      wroteSkillMd = true
     }
-    if (manifest?.files && typeof manifest.files === 'object') {
+    if (Array.isArray(manifest?.files)) {
+      for (const f of manifest.files) {
+        if (!f || typeof f.path !== 'string') continue
+        const safeRel = sanitizeSafeRelativePath(f.path)
+        if (typeof f.content === 'string') {
+          const dest = path.join(skillDir, ...safeRel.split('/'))
+          await mkdir(path.dirname(dest), { recursive: true })
+          await writeFile(dest, f.content, 'utf8')
+          if (safeRel.toLowerCase() === 'skill.md') wroteSkillMd = true
+        }
+      }
+    } else if (manifest?.files && typeof manifest.files === 'object') {
       for (const [relPath, fileContent] of Object.entries(manifest.files)) {
         const safeRel = sanitizeSafeRelativePath(relPath)
         const dest = path.join(skillDir, ...safeRel.split('/'))
         await mkdir(path.dirname(dest), { recursive: true })
         await writeFile(dest, String(fileContent ?? ''), 'utf8')
+        if (safeRel.toLowerCase() === 'skill.md') wroteSkillMd = true
       }
+    }
+
+    // ClawHub API v1 detail endpoint returns metadata without inline SKILL.md; fetch via /file?path=SKILL.md
+    if (!wroteSkillMd) {
+      const fileParams = new URLSearchParams({ path: 'SKILL.md' })
+      if (latestVer && latestVer !== 'latest') fileParams.set('version', String(latestVer))
+      const fileUrl = `${registryBase}/api/v1/skills/${encodeURIComponent(bareSlug)}/file?${fileParams.toString()}`
+      const skillMdText = await withScopedAbort(opts.signal, opts.timeoutMs ?? 30000, async (signal) => {
+        const resp = await fetchWithTransientRetry(fetchFn, fileUrl, { signal, headers: { 'User-Agent': 'dsh-skill-graft/0.2.0' } })
+        if (!resp.ok) throw new Error(`Failed to fetch ClawHub SKILL.md (${fileUrl}): HTTP ${resp.status}`)
+        return resp.text()
+      })
+      await writeFile(path.join(skillDir, 'SKILL.md'), skillMdText, 'utf8')
     }
 
     const res = await admitSkillToStore({
@@ -377,7 +565,7 @@ export async function importFromClawHub(rawSpec, opts = {}) {
       source: parsed.slug,
       sourceType: 'clawhub',
       skillPath: '.',
-      commit: manifest?.version ? String(manifest.version) : parsed.version,
+      commit: latestVer ? String(latestVer) : parsed.version,
       storeRoot: opts.storeRoot,
       lockfilePath: opts.lockfilePath,
       dshHome: opts.dshHome,
@@ -396,7 +584,7 @@ export async function importFromClawHub(rawSpec, opts = {}) {
       droppedInstallDirectives,
     }
   } finally {
-    await rm(stagingRoot, { recursive: true, force: true })
+    await rm(stagingRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
   }
 }
 
@@ -421,23 +609,16 @@ export async function importFromSource(rawSpec, opts = {}) {
 
   const discovered = await discoverSkillsAndMdc(target, { maxDepth: 4, sourceType: 'local' })
 
-  const admitted = []
-  const blocked = []
-  for (const item of discovered) {
-    const res = await admitSkillToStore({
-      sourceDir: item.skillDir,
-      source: target,
-      sourceType: item.sourceType || 'local',
-      skillPath: path.relative(target, item.skillDir).replace(/\\/g, '/') || '.',
-      entryFile: item.entryFile,
-      storeRoot: opts.storeRoot,
-      lockfilePath: opts.lockfilePath,
-      dshHome: opts.dshHome,
-      projectDir: opts.projectDir,
-    })
-    if (res.ok) admitted.push(res)
-    else blocked.push({ name: item.name, audit: res.audit })
-  }
+  const { admitted, blocked, deduplicatedCount } = await admitDiscoveredBatch(discovered, {
+    baseDir: target,
+    source: target,
+    defaultSourceType: 'local',
+    commit: null,
+    storeRoot: opts.storeRoot,
+    lockfilePath: opts.lockfilePath,
+    dshHome: opts.dshHome,
+    projectDir: opts.projectDir,
+  })
 
-  return { ok: true, discoveredCount: discovered.length, admitted, blocked }
+  return { ok: true, discoveredCount: discovered.length, deduplicatedCount, admitted, blocked }
 }

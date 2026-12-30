@@ -90,3 +90,19 @@ export function importFromSkillsSh(rawSpec: string, opts?: Record<string, unknow
 export function importFromClawHub(rawSpec: string, opts?: Record<string, unknown>): Promise<Record<string, unknown>>
 export function importFromSource(rawSpec: string, opts?: Record<string, unknown>): Promise<Record<string, unknown>>
 export function graduateSkillToNativeBundle(opts: Record<string, unknown>): Promise<Record<string, unknown>>
+export function discoverTraeRules(projectDir: string): Promise<Array<Record<string, unknown>>>
+export function discoverWindsurfRules(projectDir: string): Promise<Array<Record<string, unknown>>>
+export function isMcpSkillResource(resource: unknown): boolean
+export function discoverMcpSkills(mcpClient: unknown, options?: { serverName?: string; cursor?: string }): Promise<Array<Record<string, unknown>>>
+export function fetchMcpSkillDocument(mcpClient: unknown, uri: string, options?: { maxBytes?: number; fallbackName?: string }): Promise<Record<string, unknown>>
+export function materializeMcpSkillToStore(mcpClient: unknown, uri: string, options?: Record<string, unknown>): Promise<Record<string, unknown>>
+export const DROPPED_FIELD_SEVERITY: Readonly<Record<string, 'critical' | 'warning' | 'info'>>
+export const DROPPED_FIELD_HINTS: Readonly<Record<string, string>>
+export function lintSkillRuntimeCompatibility(
+  body: string,
+  options?: { hasScripts?: boolean; ptcMode?: boolean; archetype?: string },
+): {
+  findings: Array<{ code: string; severity: string; ruleId?: string; message: string }>
+  windowsPortability: 'clean' | 'needs-shim' | 'posix-only'
+  hasPtcTimeoutRisk: boolean
+}

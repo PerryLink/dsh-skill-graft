@@ -91,11 +91,38 @@ export async function handleGraftCommand(service, rawArgs) {
       `Chunked: ${d.chunked ? `yes (${d.totalChars} chars)` : `no (${d.totalChars} chars)`}`,
       `Disallowed tools: ${d.disallowedTools.length > 0 ? d.disallowedTools.join(', ') : 'none'}`,
       `Approved scripts: ${Object.keys(d.approvedScripts ?? {}).length}`,
-      `Dropped fields: ${d.droppedFields.length > 0 ? d.droppedFields.join(', ') : 'none'}`,
+      `Dropped fields: ${
+        Array.isArray(d.droppedFieldDetails) && d.droppedFieldDetails.length > 0
+          ? d.droppedFieldDetails.map((f) => `${f.field}[${f.severity}]`).join(', ')
+          : d.droppedFields.length > 0
+            ? d.droppedFields.join(', ')
+            : 'none'
+      }`,
+      ...(d.runtimeLint
+        ? [
+            `Runtime lint: windows=${d.runtimeLint.windowsPortability}, ptcTimeoutRisk=${d.runtimeLint.hasPtcTimeoutRisk ? 'yes' : 'no'} (${d.runtimeLint.findings?.length ?? 0} finding(s))`,
+          ]
+        : []),
       `7d telemetry: ${d.telemetry.invokes7d} invoke(s), ${d.telemetry.scripts7d} script run(s)`,
     ]
     if (d.diagnostic) lines.push(`Diagnostic: ${d.diagnostic.code} — ${d.diagnostic.message}`)
     return lines.join('\n')
+  }
+
+  if (sub === 'mcp') {
+    const uri = rest[0]
+    if (!uri) {
+      return 'Usage: /graft mcp "<skill://server/skill-name>"'
+    }
+    if (typeof service.importMcpSkill !== 'function') {
+      return 'Error: MCP skill import is not supported by this service instance.'
+    }
+    const res = await service.importMcpSkill(uri)
+    if (!res.ok) {
+      return `Add failed (${res.code || 'ERROR'}): ${res.error?.message || 'MCP skill import failed'}`
+    }
+    const admittedNames = (res.admitted ?? []).map((a) => `${a.name} [${a.record.trustTier}]`)
+    return `Admitted MCP skill (${admittedNames.length}): ${admittedNames.join(', ')}`
   }
 
   if (sub === 'update') {
@@ -168,5 +195,5 @@ export async function handleGraftCommand(service, rawArgs) {
       : `Error: ${res.error?.message || res.code}`
   }
 
-  return 'Usage: /graft <add <spec> | list | info <name> | update [name] | deactivate [name] | audit <dir> | trust <name> <tier> | remove <name> | gc [--dry-run] | graduate <name> <outDir> [--mask]>'
+  return 'Usage: /graft <add <spec> | mcp <skill://uri> | list | info <name> | update [name] | deactivate [name] | audit <dir> | trust <name> <tier> | remove <name> | gc [--dry-run] | graduate <name> <outDir> [--mask]>'
 }

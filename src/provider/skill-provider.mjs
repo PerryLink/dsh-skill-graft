@@ -92,6 +92,7 @@ export function createGraftSkillProvider(deps) {
         projectDir: typeof deps.projectDir === 'function' ? deps.projectDir() : '.',
         ptcMode: isPtcMode(deps.ctx),
         hasScripts: entry.hasScripts,
+        archetype,
         droppedFields: parsed.droppedFields,
       })
 
@@ -104,6 +105,8 @@ export function createGraftSkillProvider(deps) {
         trustTier: entry.trustTier,
         collidedWith,
         droppedFields: parsed.droppedFields,
+        droppedFieldDetails: parsed.droppedFieldDetails,
+        runtimeLint: adapted.runtimeLint,
         disallowedTools,
         globs: parsed.globs,
         alwaysApply: parsed.alwaysApply,
@@ -122,6 +125,8 @@ export function createGraftSkillProvider(deps) {
         totalChars: chunked.totalChars,
         collidedWith,
         droppedFields: parsed.droppedFields,
+        droppedFieldDetails: parsed.droppedFieldDetails,
+        runtimeLint: adapted.runtimeLint,
         disallowedTools,
         globs: parsed.globs,
         alwaysApply: parsed.alwaysApply,
