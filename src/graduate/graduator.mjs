@@ -157,8 +157,10 @@ export async function graduateSkillToNativeBundle(opts) {
 
   // Copy SKILL.md reference if present
   const srcSkillMd = path.join(opts.skillDir, 'SKILL.md')
+  let copiedSkillMd = false
   if (await pathExists(srcSkillMd)) {
     await copyFile(srcSkillMd, path.join(opts.outputDir, 'SKILL.md'))
+    copiedSkillMd = true
   }
 
   // Copy bundled scripts/ and extract CLI flags
@@ -192,9 +194,12 @@ export async function graduateSkillToNativeBundle(opts) {
   }
 
   const capabilities = primaryScript ? ['tools:register', 'subprocess'] : ['tools:register']
-  const pkgFiles = primaryScript
-    ? ['src', 'scripts', 'cordis.patch.yml', 'SKILL.md']
-    : ['src', 'cordis.patch.yml']
+  // package.json#files must mirror the artifacts actually written to outputDir:
+  // .mdc-only sources have no SKILL.md, while script-bearing skills always have scripts/.
+  const pkgFiles = ['src']
+  if (copiedScripts.length > 0) pkgFiles.push('scripts')
+  pkgFiles.push('cordis.patch.yml')
+  if (copiedSkillMd) pkgFiles.push('SKILL.md')
 
   const pkgJson = {
     name: pkgName,
@@ -359,6 +364,13 @@ test('${pkgName} tool contract passes strict v4.0 invariants', async () => {
   await writeFile(path.join(opts.outputDir, 'cordis.patch.yml'), patchYml, 'utf8')
   await writeFile(path.join(opts.outputDir, 'src', 'index.mjs'), indexMjs, 'utf8')
   await writeFile(path.join(opts.outputDir, 'test', 'smoke.test.mjs'), smokeTest, 'utf8')
+
+  // Pack gate: every declared files entry must exist in the generated bundle.
+  for (const rel of pkgFiles) {
+    if (!(await pathExists(path.join(opts.outputDir, rel)))) {
+      throw new Error(`GRADUATE_PACK_INCONSISTENT: package.json#files entry "${rel}" was not written under ${opts.outputDir}`)
+    }
+  }
 
   let masked = false
   if (opts.maskGrafted === true) {

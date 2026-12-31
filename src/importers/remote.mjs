@@ -9,7 +9,7 @@
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, rm, stat, readFile, readdir, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, stat, lstat, readFile, readdir, access, copyFile, readlink, symlink } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { withScopedAbort } from '../runtime.mjs'
@@ -137,6 +137,120 @@ async function scoreDuplicateCandidate(item, baseDir) {
   return score
 }
 
+const REPO_ROOT_SKIP_DIRS = new Set([
+  '.git',
+  '.github',
+  '.gitlab',
+  '.vscode',
+  '.idea',
+  'test',
+  'tests',
+  '__tests__',
+  'spec',
+  'docs',
+  'doc',
+  'website',
+  'site',
+  'screenshots',
+  'demo',
+  'demos',
+  'media',
+  'images',
+  'img',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  '.venv',
+  'venv',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '.next',
+  '.nuxt',
+])
+
+const REPO_ROOT_SKIP_FILE_RE =
+  /^(?:readme(?:[._-].+)?\.md|changelog(?:[._-].+)?\.md|release-notes(?:[._-].+)?\.md|install(?:[._-].+)?\.md|contributing(?:[._-].+)?\.md|code_of_conduct(?:[._-].+)?\.md|dockerfile(?:[._-].+)?|docker-compose(?:[._-].+)?\.ya?ml|makefile|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|uv\.lock|cargo\.lock|poetry\.lock)$/i
+
+const LARGE_SHOWCASE_MEDIA_EXTS = new Set([
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.gif',
+  '.avi',
+  '.mkv',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.pdf',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.7z',
+  '.wasm',
+  '.onnx',
+  '.safetensors',
+  '.pt',
+])
+const LARGE_SHOWCASE_BYTES = 1024 * 1024
+
+/**
+ * Stage a clean Skill subset when a `SKILL.md` sits at the root of a Git repository.
+ * Excludes repo-level engineering/showcase folders, non-skill root meta docs (README/Dockerfile/lockfiles),
+ * independently discovered nested sub-skill directories, and >=1 MiB showcase media archives.
+ * Never excludes `SKILL.md`, `references/`, `scripts/`, `templates/`, `prompts/`, `rules/`, `node_modules/`, or symlinks,
+ * preserving full Layer 1 SEC-001..SEC-011 security coverage.
+ *
+ * @param {string} cloneDir
+ * @param {Iterable<string>} otherSkillDirs
+ * @param {string} destDir
+ */
+export async function stageRepoRootSkill(cloneDir, otherSkillDirs, destDir) {
+  const resolvedRoot = path.resolve(cloneDir)
+  const skipAbsDirs = new Set([...(otherSkillDirs || [])].map((d) => path.resolve(d)).filter((d) => d !== resolvedRoot))
+  await mkdir(destDir, { recursive: true })
+
+  async function copyWalk(srcDir, dstDir, isRootLevel) {
+    const entries = await readdir(srcDir, { withFileTypes: true })
+    for (const entry of entries) {
+      const srcPath = path.join(srcDir, entry.name)
+      const dstPath = path.join(dstDir, entry.name)
+      const absSrc = path.resolve(srcPath)
+
+      if (entry.name === '.git') continue
+      if (skipAbsDirs.has(absSrc)) continue
+
+      const st = await lstat(srcPath)
+      if (st.isSymbolicLink()) {
+        const target = await readlink(srcPath)
+        await symlink(target, dstPath).catch(() => {})
+        continue
+      }
+
+      if (st.isDirectory()) {
+        if (isRootLevel && REPO_ROOT_SKIP_DIRS.has(entry.name.toLowerCase())) continue
+        await mkdir(dstPath, { recursive: true })
+        await copyWalk(srcPath, dstPath, false)
+        continue
+      }
+
+      if (st.isFile()) {
+        if (isRootLevel && REPO_ROOT_SKIP_FILE_RE.test(entry.name)) continue
+        const ext = path.extname(entry.name).toLowerCase()
+        if (st.size >= LARGE_SHOWCASE_BYTES && LARGE_SHOWCASE_MEDIA_EXTS.has(ext)) continue
+        await copyFile(srcPath, dstPath)
+      }
+    }
+  }
+
+  await copyWalk(resolvedRoot, destDir, true)
+  return destDir
+}
+
 async function admitDiscoveredBatch(discovered, ctx) {
   const groups = new Map()
   for (const item of discovered) {
@@ -148,6 +262,8 @@ async function admitDiscoveredBatch(discovered, ctx) {
   const admitted = []
   const blocked = []
   let deduplicatedCount = 0
+  let stagedRepoRootDir = null
+  const resolvedBase = path.resolve(ctx.baseDir)
 
   for (const candidates of groups.values()) {
     let ordered = candidates
@@ -162,8 +278,15 @@ async function admitDiscoveredBatch(discovered, ctx) {
     let won = false
     let firstBlocked = null
     for (const item of ordered) {
+      let effectiveSourceDir = item.skillDir
+      if (ctx.repoRootStageDir && path.resolve(item.skillDir) === resolvedBase) {
+        if (!stagedRepoRootDir) {
+          stagedRepoRootDir = await stageRepoRootSkill(resolvedBase, ctx.otherSkillDirs || [], ctx.repoRootStageDir)
+        }
+        effectiveSourceDir = stagedRepoRootDir
+      }
       const res = await admitSkillToStore({
-        sourceDir: item.skillDir,
+        sourceDir: effectiveSourceDir,
         source: ctx.source,
         sourceType: item.sourceType || ctx.defaultSourceType,
         skillPath: path.relative(ctx.baseDir, item.skillDir).replace(/\\/g, '/') || '.',
@@ -339,10 +462,25 @@ export async function importFromGitHub(rawSpec, opts = {}) {
       if (parsed.ref && HEX_SHA_RE.test(parsed.ref)) {
         await mkdir(cloneDir, { recursive: true })
         await runGitCommand(['-C', cloneDir, 'init', '-q'], { env, signal, subprocess: opts.subprocess })
-        await runGitCommand(['-C', cloneDir, 'fetch', '--depth', '1', '--', parsed.repoUrl, parsed.ref], { env, signal, subprocess: opts.subprocess })
-        await runGitCommand(['-C', cloneDir, 'checkout', '-q', 'FETCH_HEAD'], { env, signal, subprocess: opts.subprocess })
+        await runGitCommand(['-C', cloneDir, 'fetch', '--depth', '1', '--no-tags', '--', parsed.repoUrl, parsed.ref], { env, signal, subprocess: opts.subprocess })
+        await runGitCommand(['-C', cloneDir, '-c', 'core.longpaths=true', 'checkout', '-q', 'FETCH_HEAD'], { env, signal, subprocess: opts.subprocess })
+      } else if (parsed.subpath) {
+        const sparseArgs = ['clone', '-c', 'core.longpaths=true', '--depth', '1', '--single-branch', '--no-tags', '--filter=blob:none', '--sparse']
+        if (parsed.ref && parsed.ref !== 'HEAD') sparseArgs.push('--branch', parsed.ref)
+        sparseArgs.push('--', parsed.repoUrl, cloneDir)
+        try {
+          await runGitCommand(sparseArgs, { env, signal, subprocess: opts.subprocess })
+          await runGitCommand(['-C', cloneDir, 'sparse-checkout', 'set', '--cone', '--', parsed.subpath], { env, signal, subprocess: opts.subprocess })
+        } catch (sparseErr) {
+          if (signal?.aborted) throw sparseErr
+          await rm(cloneDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 }).catch(() => {})
+          const fallbackArgs = ['clone', '-c', 'core.longpaths=true', '--depth', '1', '--single-branch', '--no-tags']
+          if (parsed.ref && parsed.ref !== 'HEAD') fallbackArgs.push('--branch', parsed.ref)
+          fallbackArgs.push('--', parsed.repoUrl, cloneDir)
+          await runGitCommand(fallbackArgs, { env, signal, subprocess: opts.subprocess })
+        }
       } else {
-        const args = ['clone', '--depth', '1']
+        const args = ['clone', '-c', 'core.longpaths=true', '--depth', '1', '--single-branch', '--no-tags']
         if (parsed.ref && parsed.ref !== 'HEAD') {
           args.push('--branch', parsed.ref)
         }
@@ -364,8 +502,11 @@ export async function importFromGitHub(rawSpec, opts = {}) {
       )
     }
 
+    const otherSkillDirs = discovered.map((d) => d.skillDir).filter((d) => path.resolve(d) !== path.resolve(cloneDir))
     const { admitted, blocked, deduplicatedCount } = await admitDiscoveredBatch(discovered, {
       baseDir: cloneDir,
+      repoRootStageDir: path.join(stagingRoot, 'root-skill-stage'),
+      otherSkillDirs,
       source: `${parsed.owner}/${parsed.repo}`,
       defaultSourceType: effectiveSourceType,
       commit,

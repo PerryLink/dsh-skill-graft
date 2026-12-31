@@ -10,11 +10,12 @@
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { realpath, mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { computeFileSha256 } from '../lockfile/hasher.mjs'
 import { withScopedAbort, isAbortCancellation, combineAbortSignals, toErrorMessage } from '../runtime.mjs'
+import { resolveSkillScript } from '../security/containment.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -78,19 +79,22 @@ export function buildScrubbedEnv(isolatedHome, resolvedCredentials = {}) {
 
 /**
  * Resolve and validate that `relScript` stays strictly inside `<skillDir>/scripts/`.
+ * The containment boundary is the realpath of the skill root (not realpath(scripts/)),
+ * so a `scripts` junction/symlink pointing outside the skill root is rejected, as is any
+ * nested junction inside `scripts/` or lexical traversal.
  * @param {string} skillDir
  * @param {string} relScript
  */
 export async function resolveContainedScript(skillDir, relScript) {
-  const scriptsRoot = await realpath(path.join(skillDir, 'scripts'))
-  const normalizedRel = String(relScript ?? '').replace(/^scripts[\\/]/, '')
-  const candidate = path.resolve(scriptsRoot, normalizedRel)
-  const resolved = await realpath(candidate)
-  const rel = path.relative(scriptsRoot, resolved)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`SCRIPT_PATH_ESCAPE: "${relScript}" resolves outside scripts/`)
+  try {
+    const resolved = await resolveSkillScript(skillDir, relScript)
+    return { absPath: resolved.absPath, canonicalRel: resolved.canonicalRel }
+  } catch (e) {
+    if (e && e.code === 'SCRIPT_PATH_ESCAPE') {
+      throw new Error(`SCRIPT_PATH_ESCAPE: ${e.message}`)
+    }
+    throw e
   }
-  return { absPath: resolved, canonicalRel: `scripts/${rel.replace(/\\/g, '/')}` }
 }
 
 function isApprovedAnswer(answer) {
@@ -117,6 +121,7 @@ function isApprovedAnswer(answer) {
  *   trustTier: 'quarantined' | 'sandboxed' | 'trusted',
  *   approvedScripts?: Record<string, string>,
  *   credentialRefs?: string[],
+ *   auditBlocked?: boolean,
  * }} skillRecord
  * @param {{ script: string, args?: string[], timeoutMs?: number, background?: boolean }} input
  * @param {{
@@ -158,6 +163,18 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
       code: 'UNSUPPORTED_SCRIPT_TYPE',
       stdout: '',
       stderr: `Unsupported script extension "${ext}".`,
+      exitCode: -1,
+    }
+  }
+
+  // Direct-config entries that failed the Layer 1 audit are never executed, even if the
+  // target script itself is contained inside scripts/.
+  if (skillRecord.auditBlocked) {
+    return {
+      ok: false,
+      code: 'SECURITY_BLOCKED',
+      stdout: '',
+      stderr: `Skill "${skillRecord.name}" failed the direct-configuration security audit; script execution is blocked.`,
       exitCode: -1,
     }
   }

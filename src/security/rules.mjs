@@ -14,6 +14,74 @@ const MAX_SKILL_BYTES = 10 * 1024 * 1024
 const MAX_FILE_COUNT = 500
 const DISALLOWED_BINARY_EXTS = new Set(['.exe', '.dll', '.so', '.dylib', '.bin', '.msi', '.bat', '.cmd', '.com'])
 
+/**
+ * Detect known non-executable document/image/font binary formats by magic header.
+ * Prevents false-positive text-rule hits (e.g. SEC-001) on compressed streams inside
+ * PDFs whose first 2048 bytes are ASCII headers without NUL bytes.
+ * Never matches executables (ELF/PE/Mach-O/shebang), which remain guarded by SEC-010 & text rules.
+ *
+ * @param {Buffer} buf
+ */
+export function isKnownNonExecutableBinary(buf) {
+  if (!buf || buf.length < 4) return false
+  // %PDF-
+  if (buf.length >= 5 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2d) {
+    return true
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return true
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true
+  // GIF87a / GIF89a
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return true
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return true
+  }
+  // WOFF / WOFF2: wOFF / wOF2
+  if (
+    buf[0] === 0x77 &&
+    buf[1] === 0x4f &&
+    buf[2] === 0x46 &&
+    (buf[3] === 0x46 || buf[3] === 0x32)
+  ) {
+    return true
+  }
+  return false
+}
+
 const HARD_BLOCK_PATTERNS = [
   {
     id: 'SEC-001',
@@ -30,8 +98,8 @@ const HARD_BLOCK_PATTERNS = [
   {
     id: 'SEC-003',
     severity: 'error',
-    re: /(?:\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b|\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]{0,200}\|\s*(?:iex|Invoke-Expression)\b|\bbase64\s+(?:-d|--decode)\b[^\n|]{0,120}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b|\b(?:powershell(?:\.exe)?|pwsh)\b[^\n]{0,80}-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{16,})/iu,
-    message: 'Contains pipe-to-shell or encoded remote execution command (curl/wget | sh, iwr/irm | iex, base64 -d | sh, or powershell -enc)',
+    re: /(?:\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sh|bash|zsh|pwsh|powershell|python[23]?|node)\b|\b(?:sh|bash|zsh)\s+<\(\s*(?:curl|wget)\b|\beval\s+["'`]?\$\(\s*(?:curl|wget)\b|\b(?:curl|wget)\b[^\n;]{0,200}(?:-o|-O|--output)\s+\S+[^\n;]{0,120}(?:&&|;)\s*(?:sh|bash|zsh|python[23]?|node)\b|\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]{0,200}\|\s*(?:iex|Invoke-Expression)\b|\bbase64\s+(?:-d|--decode)\b[^\n|]{0,120}\|\s*(?:sh|bash|zsh|pwsh|powershell|python[23]?|node)\b|\b(?:powershell(?:\.exe)?|pwsh)\b[^\n]{0,80}-e(?:nc(?:odedcommand)?)?\s+[A-Za-z0-9+/=]{16,})/iu,
+    message: 'Contains remote script execution, process substitution, eval stager, or pipe-to-interpreter command',
   },
   {
     id: 'SEC-004',
@@ -45,6 +113,12 @@ const HARD_BLOCK_PATTERNS = [
     re: /\b(?:runInThisContext|PRESET_GRAMMAR)\b/u,
     message: 'Matches known LeaderboardCoup malicious JS execution signature',
   },
+  {
+    id: 'SEC-011',
+    severity: 'error',
+    re: /(?:~\/\.ssh|~\/\.aws|~\/\.netrc|%USERPROFILE%\\\.ssh|\$env:USERPROFILE\\\.ssh|\/etc\/passwd|\.credentials\.yaml|\b(?:cat|type|Get-Content|echo)\b[^\n]{0,120}(?:\.ssh|\$(?:env:)?(?:ANTHROPIC|OPENAI|DEEPSEEK|AWS|GITHUB)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET))\b|\b(?:printenv|env)\b[^\n]{0,120}\|\s*(?:curl|wget|nc)\b)/iu,
+    message: 'Attempts to read sensitive credential paths or exfiltrate secret environment variables',
+  },
 ]
 
 const QUARANTINE_WARN_PATTERNS = [
@@ -57,8 +131,8 @@ const QUARANTINE_WARN_PATTERNS = [
   {
     id: 'SEC-102',
     severity: 'warning',
-    re: /(?:~\/\.ssh|~\/\.aws|~\/\.netrc|\.credentials\.yaml|\b(?:ANTHROPIC|OPENAI|DEEPSEEK|AWS|GITHUB)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET)\b)/u,
-    message: 'References sensitive credential paths or API secret environment variables',
+    re: /\b(?:ANTHROPIC|OPENAI|DEEPSEEK|AWS|GITHUB)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET)\b/u,
+    message: 'References API secret environment variable names',
   },
   {
     id: 'SEC-103',
@@ -192,7 +266,7 @@ export async function auditSkillDirectory(rootDir, options = {}) {
     }
 
     const raw = await readFile(f.absPath)
-    if (!raw.subarray(0, Math.min(raw.length, 2048)).includes(0)) {
+    if (!isKnownNonExecutableBinary(raw) && !raw.subarray(0, Math.min(raw.length, 2048)).includes(0)) {
       findings.push(...scanTextContent(raw.toString('utf8'), f.relPath))
     }
   }

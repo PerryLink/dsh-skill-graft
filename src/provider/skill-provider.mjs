@@ -7,12 +7,13 @@
  * - contained `references/` reader and synchronous passive-rules cache
  */
 
-import { readFile, realpath } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { parseSkillDocument, classifySkillArchetype, toKebabCase } from '../normalizer/frontmatter.mjs'
 import { buildCompactionSafeBody } from '../normalizer/section-chunker.mjs'
 import { adaptSkillBodyForDsh } from '../normalizer/ptc-adapter.mjs'
 import { isPtcMode } from '../runtime.mjs'
+import { resolveSkillEntryFile, resolveSkillReference } from '../security/containment.mjs'
 
 export const GRAFT_PROVIDER_RANK = 250
 export const GRAFT_PROVIDER_NAME = 'perrylink-skill-graft'
@@ -46,6 +47,15 @@ function parseDisallowedTools(rawFields) {
  *   getReservedNames?: () => Set<string>,
  *   projectDir?: () => string,
  *   onActivate?: (record: any) => void,
+ *   auditEntry?: (entry: any) => Promise<{
+ *     ok: boolean,
+ *     code?: string,
+ *     message?: string,
+ *     findings?: any[],
+ *     trustTier?: string,
+ *     recommendedTier?: string,
+ *     securityGrade?: string,
+ *   } | null>,
  * }} deps
  */
 export function createGraftSkillProvider(deps) {
@@ -76,7 +86,8 @@ export function createGraftSkillProvider(deps) {
 
   async function loadRecord(entry, reservedNames) {
     try {
-      const absEntry = path.join(entry.skillDir, entry.entryFile || 'SKILL.md')
+      // Anchor at the real skill root and reject traversal/junction escapes for the entry file.
+      const { absEntry } = await resolveSkillEntryFile(entry.skillDir, entry.entryFile || 'SKILL.md')
       const raw = await readFile(absEntry, 'utf8')
       const isMdc = absEntry.toLowerCase().endsWith('.mdc')
       const parsed = parseSkillDocument(raw, { fallbackName: entry.name, isMdc })
@@ -153,7 +164,7 @@ export function createGraftSkillProvider(deps) {
       }
     } catch (e) {
       diagnostics.set(entry.name, {
-        code: 'LOAD_ERROR',
+        code: e?.code === 'ENTRY_PATH_ESCAPE' ? 'ENTRY_PATH_ESCAPE' : 'LOAD_ERROR',
         message: e instanceof Error ? e.message : String(e),
       })
       return null
@@ -170,7 +181,31 @@ export function createGraftSkillProvider(deps) {
 
     for (const entry of entries) {
       options?.signal?.throwIfAborted?.()
-      const rec = await loadRecord(entry, reservedNames)
+      let effectiveEntry = entry
+      if (typeof deps.auditEntry === 'function') {
+        let verdict = null
+        try {
+          verdict = await deps.auditEntry(entry)
+        } catch (e) {
+          verdict = {
+            ok: false,
+            code: 'AUDIT_ERROR',
+            message: e instanceof Error ? e.message : String(e),
+          }
+        }
+        if (verdict && verdict.ok === false) {
+          diagnostics.set(entry.name, {
+            code: verdict.code || 'SECURITY_BLOCKED',
+            message: verdict.message || `Skill "${entry.name}" failed the direct-configuration security audit.`,
+            findings: Array.isArray(verdict.findings) ? verdict.findings : [],
+          })
+          continue
+        }
+        if (verdict && typeof verdict.trustTier === 'string') {
+          effectiveEntry = { ...entry, trustTier: verdict.trustTier }
+        }
+      }
+      const rec = await loadRecord(effectiveEntry, reservedNames)
       if (!rec) continue
 
       if (rec.metadata.archetype === 'passive-rule') {
@@ -308,7 +343,8 @@ export function createGraftSkillProvider(deps) {
 
   /**
    * Read an auxiliary file strictly contained inside `<skillDir>/references/`.
-   * Defends against `../` path traversal and symlink escapes via `realpath()`.
+   * Defends against `../` path traversal and symlink/junction escapes anchored at the
+   * skill-root realpath (see security/containment.mjs).
    *
    * @param {string} name
    * @param {string} refPath
@@ -322,22 +358,16 @@ export function createGraftSkillProvider(deps) {
     if (!cached) return { ok: false, code: 'SKILL_NOT_FOUND' }
 
     try {
-      const refsRoot = await realpath(path.join(cached.skillDir, 'references'))
-      const stripped = String(refPath ?? '').replace(/^references[\\/]/, '')
-      const candidate = path.resolve(refsRoot, stripped)
-      const resolved = await realpath(candidate)
-      const rel = path.relative(refsRoot, resolved)
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
-        return { ok: false, code: 'REFERENCE_PATH_ESCAPE' }
-      }
-      const raw = await readFile(resolved, 'utf8')
+      // Anchor at the skill root realpath (not realpath(references/)) so a references junction
+      // pointing outside the skill root, or a nested junction inside references/, is rejected.
+      const resolvedRef = await resolveSkillReference(cached.skillDir, refPath)
+      const raw = await readFile(resolvedRef.absPath, 'utf8')
       const content = raw.length > MAX_REFERENCE_CHARS ? `${raw.slice(0, MAX_REFERENCE_CHARS)}\n...[truncated]` : raw
-      const canonicalRel = `references/${rel.replace(/\\/g, '/')}`
       return {
         ok: true,
         name,
-        sectionId: canonicalRel,
-        title: path.basename(resolved),
+        sectionId: resolvedRef.canonicalRel,
+        title: path.basename(resolvedRef.absPath),
         chars: content.length,
         content,
       }

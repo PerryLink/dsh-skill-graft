@@ -15,6 +15,7 @@
   "files": [
     "src",
     "docs/assets/*",
+    "docs/COMPATIBLE_SKILLS.md",
     "cordis.patch.yml",
     "types.d.ts",
     "README.md",

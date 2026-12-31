@@ -29,6 +29,7 @@ import {
   gcOrphanStoreDirs,
 } from './lockfile/store.mjs'
 import { auditSkillDirectory } from './security/rules.mjs'
+import { resolveSkillEntryFile } from './security/containment.mjs'
 import { createGraftSkillProvider } from './provider/skill-provider.mjs'
 import {
   selectPassiveRulesForFiles,
@@ -67,6 +68,9 @@ import {
   parseGeminiExtensionManifest,
   parsePiPackageManifest,
   deduplicateRulesSemantically,
+  SOURCE_PRIORITY,
+  SOURCE_PRIORITY_ALIASES,
+  sourcePriorityFor,
 } from './importers/external-manifests.mjs'
 import { DROPPED_FIELD_SEVERITY, DROPPED_FIELD_HINTS } from './normalizer/frontmatter.mjs'
 import { lintSkillRuntimeCompatibility } from './normalizer/ptc-adapter.mjs'
@@ -322,7 +326,16 @@ export function buildGraftTools(service, ctx) {
       },
     ],
     async execute(input, execCtx) {
+      // Direct-config entries are audited before any script execution decision.
+      let auditResult = null
+      if (typeof service.ensureEntryAudited === 'function') {
+        auditResult = await service.ensureEntryAudited(input.skill).catch(() => null)
+      }
       const entry = service.getEntry(input.skill)
+      if (entry && auditResult && auditResult.ok === false) {
+        entry.auditBlocked = true
+        entry.auditFindings = Array.isArray(auditResult.findings) ? auditResult.findings : []
+      }
       if (!entry) {
         return {
           ok: false,
@@ -429,6 +442,106 @@ export function apply(ctx, config = {}) {
           ? path.join(path.dirname(effectiveLockfilePath), 'telemetry.json')
           : null
   const telemetry = createSkillTelemetry({ persistencePath: effectiveTelemetryPath })
+
+  // Direct-config entries bypass admission; reuse the Layer 1 security audit and realpath
+  // containment before they can be listed, read, or executed. Only error-level findings block;
+  // configured trustTier values (from config, lockfile, or explicit user promotions) are
+  // preserved so hydration and /graft trust never get downgraded by a re-audit.
+  const ENTRY_AUDIT_TTL_MS = 3000
+  const entryAuditCache = new Map()
+  // Audit failures are remembered for the current gate decision but never served from the
+  // success cache, so a repaired entry can recover on the next list() without waiting for TTL.
+  const entryAuditFailures = new Map()
+
+  function entryAuditKey(entry) {
+    return `${entry.name}\u0000${entry.skillDir}\u0000${entry.entryFile || 'SKILL.md'}\u0000${entry.sourceType || ''}`
+  }
+
+  function clearEntryAuditCache() {
+    entryAuditCache.clear()
+    entryAuditFailures.clear()
+  }
+
+  async function runConfiguredEntryAudit(entry) {
+    try {
+      await resolveSkillEntryFile(entry.skillDir, entry.entryFile || 'SKILL.md')
+    } catch (e) {
+      return {
+        ok: false,
+        code: e?.code === 'ENTRY_PATH_ESCAPE' ? 'ENTRY_PATH_ESCAPE' : 'LOAD_ERROR',
+        message: e instanceof Error ? e.message : String(e),
+        findings: [],
+      }
+    }
+    try {
+      const audit = await auditSkillDirectory(entry.skillDir, { sourceType: entry.sourceType })
+      if (!audit.ok) {
+        const errors = audit.findings.filter((f) => f.severity === 'error')
+        return {
+          ok: false,
+          code: 'SECURITY_BLOCKED',
+          message: `Direct-config skill "${entry.name}" failed the security audit: ${errors.map((f) => f.ruleId ?? f.rule).join(', ') || 'blocked'}`,
+          findings: audit.findings,
+          recommendedTier: audit.recommendedTier,
+          securityGrade: audit.securityGrade,
+        }
+      }
+      return {
+        ok: true,
+        findings: audit.findings,
+        recommendedTier: audit.recommendedTier,
+        securityGrade: audit.securityGrade,
+      }
+    } catch (e) {
+      return {
+        ok: false,
+        code: 'LOAD_ERROR',
+        message: e instanceof Error ? e.message : String(e),
+        findings: [],
+      }
+    }
+  }
+
+  function getEntryAuditRecord(entry) {
+    const key = entryAuditKey(entry)
+    const now = Date.now()
+    const cached = entryAuditCache.get(key)
+    if (cached) {
+      if (cached.pending) return cached
+      if (now - cached.at < ENTRY_AUDIT_TTL_MS) return cached
+    }
+    const record = { at: now, pending: true, promise: null, result: null }
+    record.promise = runConfiguredEntryAudit(entry).then((result) => {
+      record.pending = false
+      record.at = Date.now()
+      record.result = result
+      if (result.ok === false) {
+        entryAuditFailures.set(key, result)
+        entryAuditCache.delete(key)
+      } else {
+        entryAuditFailures.delete(key)
+      }
+      return result
+    })
+    entryAuditCache.set(key, record)
+    return record
+  }
+
+  async function auditConfiguredEntry(entry) {
+    const record = getEntryAuditRecord(entry)
+    const result = record.pending ? await record.promise : record.result
+    return result
+  }
+
+  function peekConfiguredEntryAudit(entry) {
+    const key = entryAuditKey(entry)
+    const failure = entryAuditFailures.get(key)
+    if (failure) return failure
+    const cached = entryAuditCache.get(key)
+    if (!cached || cached.pending) return null
+    if (Date.now() - cached.at >= ENTRY_AUDIT_TTL_MS) return null
+    return cached.result
+  }
 
   const resolveProjectDir = () =>
     typeof config.projectDir === 'string' && config.projectDir.trim()
@@ -610,6 +723,7 @@ export function apply(ctx, config = {}) {
       return reserved
     },
     projectDir: () => resolveProjectDir(),
+    auditEntry: (entry) => auditConfiguredEntry(entry),
   })
 
   const service = {
@@ -620,7 +734,25 @@ export function apply(ctx, config = {}) {
     listPassiveRules: () => provider.listPassiveRules(),
     getPassiveRulesSync: () => provider.getPassiveRulesSync(),
     get: (candidateOrName, opts) => provider.get(candidateOrName, opts),
-    getEntry: (skillName) => effectiveEntries().find((e) => e.name === skillName) ?? null,
+    getEntry: (skillName) => {
+      const entry = effectiveEntries().find((e) => e.name === skillName)
+      if (!entry) return null
+      const audit = peekConfiguredEntryAudit(entry)
+      if (!audit) return { ...entry }
+      if (audit.ok === false) {
+        return {
+          ...entry,
+          auditBlocked: true,
+          auditFindings: Array.isArray(audit.findings) ? audit.findings : [],
+        }
+      }
+      return { ...entry }
+    },
+    ensureEntryAudited: async (skillName) => {
+      const entry = effectiveEntries().find((e) => e.name === skillName)
+      if (!entry) return null
+      return await auditConfiguredEntry(entry)
+    },
     readSection: (skillName, sectionId) => provider.readSection(skillName, sectionId),
     readReference: (skillName, refPath) => provider.readReference(skillName, refPath),
     getSectionIdsSync: (skillName) => provider.getSectionIdsSync(skillName),
@@ -641,6 +773,7 @@ export function apply(ctx, config = {}) {
         }
       }
       entries = [...byName.values()]
+      clearEntryAuditCache()
       await provider.list().catch(() => {})
       provider.scheduleInvalidate()
       return ok({ hydrated: loaded.length, total: entries.length })
@@ -682,6 +815,7 @@ export function apply(ctx, config = {}) {
             },
           ]
         }
+        clearEntryAuditCache()
         await provider.list().catch(() => {})
         provider.scheduleInvalidate()
       }
@@ -719,6 +853,7 @@ export function apply(ctx, config = {}) {
             },
           ]
         }
+        clearEntryAuditCache()
         await provider.list().catch(() => {})
         provider.scheduleInvalidate()
       }
@@ -836,12 +971,14 @@ export function apply(ctx, config = {}) {
     },
     registerEntry(entry) {
       entries = [...entries.filter((e) => e.name !== entry.name), entry]
+      clearEntryAuditCache()
       provider.scheduleInvalidate()
       return ok({ name: entry.name })
     },
     async removeEntry(skillName, options = {}) {
       const prevLen = entries.length
       entries = entries.filter((e) => e.name !== skillName)
+      clearEntryAuditCache()
       service.deactivateGuard(skillName)
       if (effectiveLockfilePath) {
         await removeSkillFromLock(skillName, effectiveLockfilePath, options)
@@ -862,6 +999,10 @@ export function apply(ctx, config = {}) {
     async graduate(skillName, outputDir, opts = {}) {
       const entry = effectiveEntries().find((e) => e.name === skillName)
       if (!entry) return err('NOT_FOUND', `Skill "${skillName}" not registered`)
+      const audit = await auditConfiguredEntry(entry)
+      if (audit && audit.ok === false) {
+        return err('SECURITY_BLOCKED', `Skill "${skillName}" failed the security audit: ${audit.message || audit.code}`)
+      }
       const maskGrafted = Boolean(opts?.maskGrafted)
       const res = await graduateSkillToNativeBundle({
         skillName,
@@ -1066,6 +1207,9 @@ export {
   parseGeminiExtensionManifest,
   parsePiPackageManifest,
   deduplicateRulesSemantically,
+  SOURCE_PRIORITY,
+  SOURCE_PRIORITY_ALIASES,
+  sourcePriorityFor,
   scanLocalAgentRoots,
   isMcpSkillResource,
   discoverMcpSkills,
