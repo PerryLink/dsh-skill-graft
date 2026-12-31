@@ -79,7 +79,7 @@ dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-gr
 ## मुख्य क्षमताएँ
 
 - **मल्टी-सोर्स डिस्कवरी व सुरक्षित अनपैकिंग**: नेस्टेड `**/SKILL.md` (गहराई `<= 4`) और `.cursor/rules/*.mdc` खोजता है; Claude Code प्लगइन से केवल `skills/` और `commands/` निकालता है; सख्त allowlist, `GIT_CONFIG_NOSYSTEM=1` व 40-अक्षर SHA फ़ेच से GitHub क्लोन को सुरक्षित रखता है; ClawHub के `install`/`postinstall` हटाकर क्वारंटीन में रखता है।
-- **Layer 1 सुरक्षा गेट और एटॉमिक v2 लॉकफ़ाइल**: `SEC-001`–`SEC-010` (पाथ ट्रैवर्सल, सिमलिंक, छिपे Unicode, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc`, `base64 -d | sh` अवरुद्ध); लॉकफ़ाइल और टेलीमेट्री `writeFileAtomic` से एटॉमिक रूप से सहेजे जाते हैं।
+- **Layer 1 सुरक्षा गेट और एटॉमिक v2 लॉकफ़ाइल**: `SEC-001`–`SEC-011` (पाथ ट्रैवर्सल, सिमलिंक, छिपे Unicode, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc`, `base64 -d | sh` अवरुद्ध); लॉकफ़ाइल और टेलीमेट्री `writeFileAtomic` से एटॉमिक रूप से सहेजे जाते हैं।
 - **BM25 खोज (EN/CJK), PTC और एंटी-ट्रंकेशन चंकिंग**: `graft_search` ज़ीरो-डिपेंडेंसी BM25 उपयोग करता है; `run_code` के लिए `tools.*` मैपिंग जोड़ता है; `6,000` अक्षरों से बड़े दस्तावेज़ चंक करता है और `graft_read_section` / `graft_run_script` त्रुटियों में `recoveryHint` देता है।
 - **सत्र-स्तरीय टूल गार्ड, डबल-लेयर KV-Cache `.mdc` व एंटी-कॉम्पैक्शन एंकर**: `ctx.tools.guard()` ग्लोबल व सत्र स्कोप मिलाता है; `.mdc` को स्टैटिक (`order: 130`) व डायनामिक (`order: 260`) स्लॉट में बाँटता है, `<active_grafted_skills>` (`order: 265`) जोड़ता है और Cordis `4.0.0-rc.17` अग्रिम संगतता (ड्यूल `provide`, Standard Schema V1 `schema`, `fiber.signal` रद्दीकरण) प्रदान करता है।
 - **SHA-256 स्क्रिप्ट अनुमोदन व अलग `fork` रनर**: `graft_run_script` `scripts/` के भीतर `realpath` जांचता है, पहली बार चलाने पर SHA-256 अनुमोदन कार्ड दिखाता है, `DSH_*` वेरिएबल हटाता है और LEV-7 बैकग्राउंड जॉब्स समर्थन देता है; `graft_run_forked` `context: fork` स्किल को रीड-ओनली सब-एजेंट में चलाता है।
@@ -117,3 +117,12 @@ npm test
 ```
 
 **Apache-2.0** लाइसेंस के अंतर्गत ओपन-सोर्स (देखें [LICENSE](LICENSE))।
+
+<!-- automd:compatible-skills -->
+### सत्यापित संगत बाहरी Skills (278/311 रिपॉज़िटरी, 89.4%)
+
+**311 बाहरी रिपॉज़िटरी** पर स्वचालित सैंडबॉक्स सत्यापन: **278 रिपॉज़िटरी संगत (89.4%; टाइमआउट छोड़कर 89.4%)** और **18,354+ व्यक्तिगत Skills** सुरक्षित रूप से स्वीकृत।
+
+- प्रमुख सत्यापित रिपॉज़िटरी: `github:mattpocock/skills` (39) · `github:obra/superpowers` (15) · `github:multica-ai/andrej-karpathy-skills` (2) · `github:DietrichGebert/ponytail` (15) · `github:anthropics/skills` (18) · `github:nextlevelbuilder/ui-ux-pro-max-skill` (13)
+- पूर्ण सूची और `/graft add` कमांड: [docs/COMPATIBLE_SKILLS.md](docs/COMPATIBLE_SKILLS.md)
+<!-- /automd:compatible-skills -->

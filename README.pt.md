@@ -81,7 +81,7 @@ Todos os plugins PerryLink podem ser encontrados no marketplace integrado do DSH
 ## Recursos principais
 
 - **Descoberta multifonte e desempacotamento seguro**: Descobre `**/SKILL.md` aninhados (profundidade `<= 4`) e `.cursor/rules/*.mdc`; desempacota plugins do Claude Code extraindo apenas `skills/` e `commands/`; isola clones do GitHub com listas de permissão estritas, `GIT_CONFIG_NOSYSTEM=1` e SHA de 40 caracteres; remove `install`/`postinstall` do ClawHub e força quarentena.
-- **Portão Camada 1 e lockfile v2 atômico**: Executa `SEC-001`–`SEC-010` (bloqueando path traversal, symlinks, caracteres Unicode ocultos, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc` e `base64 -d | sh`); grava lockfile e telemetria atomicamente via `writeFileAtomic`.
+- **Portão Camada 1 e lockfile v2 atômico**: Executa `SEC-001`–`SEC-011` (bloqueando path traversal, symlinks, caracteres Unicode ocultos, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc` e `base64 -d | sh`); grava lockfile e telemetria atomicamente via `writeFileAtomic`.
 - **Busca BM25 (EN/CJK), PTC e fragmentação antitruncamento**: `graft_search` usa BM25 ponderado sem dependências; adapta `run_code` com `tools.*`; fragmenta documentos acima de `6.000` caracteres e retorna `recoveryHint` acionáveis em falhas de `graft_read_section` / `graft_run_script`.
 - **Guarda por sessão, `.mdc` em dupla camada KV-Cache e âncora anticompressão**: `ctx.tools.guard()` une escopos global e por sessão; divide `.mdc` em prefixo estático (`order: 130`) e cauda dinâmica (`order: 260`), inclui `<active_grafted_skills>` (`order: 265`) e compatibilidade antecipada com Cordis `4.0.0-rc.17` (`provide` dual, Standard Schema V1 `schema`, cancelamento `fiber.signal` sem vazamento).
 - **Aprovação SHA-256 de scripts e runner `fork` isolado**: `graft_run_script` valida contenção `realpath` em `scripts/`, exige cartão de aprovação com SHA-256 e contagem regressiva, limpa variáveis `DSH_*` e suporta Jobs LEV-7; `graft_run_forked` executa skills `context: fork` em subagente isolado somente leitura.
@@ -111,6 +111,15 @@ Todos os plugins PerryLink podem ser encontrados no marketplace integrado do DSH
 - **Limites**: Plugins do DSH compartilham processo com o host; `ctx.sandbox` restringe escrita em disco, mas não atua como firewall de rede do SO. Veja [SECURITY.md](SECURITY.md) e [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Capacidades declaradas**: `fs:read`, `fs:write`, `subprocess`, `network:egress`, `credentials:read`, `system-prompt:write`, `tools:register` e rótulo `prompt-modification` (usado estritamente para anexar regras passivas `.mdc` via `globs`).
 - **Compatibilidade**: DSH `^0.4.1-alpha.1` (`DSC-14` `DSH-ENTRY runtime` PASS, 31 testes de regressão e suíte E2E `scripts/e2e-smoke.mjs`), Cordis 4.3 + compatibilidade `4.0.0-rc.17`, Node.js `^24.22.3 || >=26.13.1`, Windows / macOS / Linux.
+
+<!-- automd:compatible-skills -->
+### Skills externos compatíveis verificados (278/311 repositórios, 89.4%)
+
+Verificação automatizada em sandbox em **311 repositórios externos deduplicados**: **278 repositórios compatíveis (89.4%; 89.4% excluindo timeouts)** e **18,354+ skills admitidos** com zero falhas de importação ou runtime.
+
+- Repositórios em destaque: `github:mattpocock/skills` (39) · `github:obra/superpowers` (15) · `github:multica-ai/andrej-karpathy-skills` (2) · `github:DietrichGebert/ponytail` (15) · `github:anthropics/skills` (18) · `github:nextlevelbuilder/ui-ux-pro-max-skill` (13)
+- Catálogo completo com comandos `/graft add`: [docs/COMPATIBLE_SKILLS.md](docs/COMPATIBLE_SKILLS.md)
+<!-- /automd:compatible-skills -->
 
 ## Desenvolvimento e licença
 

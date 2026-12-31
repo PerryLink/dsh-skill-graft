@@ -96,7 +96,7 @@ dsh --profile web --dump-config | Select-String -Pattern 'id: perrylink-skill-gr
 ## 核心能力
 
 - **多源发现与安全拆包**：支持深度 `<= 4` 的嵌套 `**/SKILL.md` 发现、完整多行 YAML 列表/块标量解析、Cursor `.cursor/rules/*.mdc` 及独立 `.mdc` 目录直接导入（按文件名命名）、Claude Code 插件安全拆包（仅提取 `skills/` 与 `commands/`，剔除 `hooks`/`monitors`/`bin`/`workflows`），以及 `GIT_CONFIG_NOSYSTEM=1` 隔离浅克隆、参数白名单校验与 40 位 SHA 精确拉取；ClawHub 自动剥离 `install`/`postinstall`/`requires.bins` 指令并强制入隔离区。
-- **Layer 1 供应链闸门与原子 v2 锁文件**：入库前执行 `SEC-001`–`SEC-010` 静态扫描，硬拦截路径穿越、符号链接越界、意外 `node_modules/`、Unicode bidi/隐藏字符（放行合法文件首部 UTF-8 BOM）、`curl \ | sh` 跨行管道、PowerShell `iwr/irm | iex`（含反引号续行与 `-enc`）及 `base64 -d | sh`；锁文件与遥测统一走 `writeFileAtomic` 串行原子写入。
+- **Layer 1 供应链闸门与原子 v2 锁文件**：入库前执行 `SEC-001`–`SEC-011` 静态扫描，硬拦截路径穿越、符号链接越界、意外 `node_modules/`、Unicode bidi/隐藏字符（放行合法文件首部 UTF-8 BOM）、`curl \ | sh` 跨行管道、PowerShell `iwr/irm | iex`（含反引号续行与 `-enc`）及 `base64 -d | sh`；锁文件与遥测统一走 `writeFileAtomic` 串行原子写入。
 - **中英文 BM25 检索、PTC 适配与防截断分片**：`graft_search` 内置零依赖字段加权 BM25（支持英文词干与中文双字切分）；自动检测 `run_code` PTC 模式并追加 `tools.*` SDK 尾注；正文超过 `6,000` 字符时按标题或 3,500 字符窗口分片，`graft_read_section` / `graft_run_script` 失败时附带可执行的 `recoveryHint` 恢复提示。
 - **会话级单调硬护栏、双层 KV-Cache `.mdc` 与抗压缩锚点**：`ctx.tools.guard()` 合并全局与会话作用域并自动绑定真实 `skill` 激活（带 128 会话 LRU）；`.mdc` 拆分为静态前缀槽（`order: 130` `alwaysApply`）与动态尾部槽（`order: 260` `globs`，支持 Windows/POSIX 路径归一化与 `**` 匹配），并新增 `order: 265` `<active_grafted_skills>` 槽位在上下文压缩后保留已激活技能与未读分片。
 - **SHA-256 脚本审批与隔离 Fork 运行**：`graft_run_script` 校验 `realpath` 收容于 `scripts/` 内，首次执行经 `ctx.userQuestions.ask` 弹出带 SHA-256 摘要与倒计时的审批卡片，运行时擦除 `DSH_*` 等宿主敏感环境变量（Windows 下保留 `SystemRoot`/`COMSPEC`/`PATHEXT`）并支持 LEV-7 后台 Jobs；`graft_run_forked` 为 `context: fork` 技能创建带只读 `tools.guard` 的隔离 DSH 子代理。
@@ -199,6 +199,15 @@ Section or reference not found
 | Cordis ID | `perrylink-skill-graft`（Cordis 4.3 兼容并前瞻对齐 `4.0.0-rc.17`：双轨 `provide`、同步 Standard Schema V1 `schema`、`fiber.signal` 零泄漏取消） |
 | 平台 | Windows、macOS、Linux（纯 Node ESM，零原生二进制依赖） |
 | 模型 | 任意（支持默认 PTC `run_code` 模式与传统工具调用双模自适应） |
+
+<!-- automd:compatible-skills -->
+### 已验证兼容的外部 Skills 生态（278/311 仓库，89.4%）
+
+在独立沙盒中对 **311 个去重外部仓库**（GitHub 高星、Claude 生态、WorkBuddy、ClawHub、Cursor `.mdc`、`skills.sh`）完成了自动化安全审计与端到端检索验证：**278 个仓库兼容通过（89.4%，排除大仓超时后 89.4%）**，累计安全入库 **18,354+ 个单体 Skill**，零未解决解析/运行时缺陷。
+
+- 代表性已验证仓：`github:mattpocock/skills` (39) · `github:obra/superpowers` (15) · `github:multica-ai/andrej-karpathy-skills` (2) · `github:DietrichGebert/ponytail` (15) · `github:anthropics/skills` (18) · `github:nextlevelbuilder/ui-ux-pro-max-skill` (13)
+- 完整清单与一键 `/graft add` 命令见：[docs/COMPATIBLE_SKILLS.md](docs/COMPATIBLE_SKILLS.md)
+<!-- /automd:compatible-skills -->
 
 ## FAQ
 

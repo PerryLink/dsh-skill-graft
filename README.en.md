@@ -94,7 +94,7 @@ All PerryLink plugins can be browsed in the built-in DSH Desktop marketplace: **
 ## Core Capabilities
 
 - **Multi-source discovery & safe unpacking**: Discovers nested `**/SKILL.md` (depth `<= 4`), `.cursor/rules/*.mdc`, and standalone `.mdc` directories (named by filename) with full multiline YAML list/block-scalar parsing; unpacks Claude Code plugin bundles safely (extracting only `skills/` and `commands/`, stripping `hooks`/`monitors`/`bin`/`workflows`); isolates GitHub clones with strict ref/owner allowlists, `GIT_CONFIG_NOSYSTEM=1`, and 40-char SHA fetch; strips ClawHub `install`/`postinstall`/`requires.bins` directives and forces quarantine.
-- **Layer 1 supply-chain gate & atomic v2 lockfile**: Runs `SEC-001`–`SEC-010` static rules before admission to block path traversal, symlink escapes, unexpected `node_modules/`, Unicode bidi/hidden characters (allowing valid leading UTF-8 BOM), backslash-continued `curl \ | sh`, PowerShell `iwr/irm | iex` (including backtick continuations and `-enc`), and `base64 -d | sh`; writes lockfile and telemetry atomically via `writeFileAtomic`.
+- **Layer 1 supply-chain gate & atomic v2 lockfile**: Runs `SEC-001`–`SEC-011` static rules before admission to block path traversal, symlink escapes, unexpected `node_modules/`, Unicode bidi/hidden characters (allowing valid leading UTF-8 BOM), backslash-continued `curl \ | sh`, PowerShell `iwr/irm | iex` (including backtick continuations and `-enc`), and `base64 -d | sh`; writes lockfile and telemetry atomically via `writeFileAtomic`.
 - **EN/CJK BM25 search, PTC adaptation & anti-truncation chunking**: `graft_search` uses zero-dependency field-weighted BM25 (EN stemming + CJK bigrams); detects `run_code` PTC mode and appends `tools.*` SDK mapping hints; splits bodies over `6,000` chars by headings or 3,500-char windows, returning actionable `recoveryHint` guidance on `graft_read_section` / `graft_run_script` errors.
 - **Session-scoped tool guard, dual-layer KV-cache `.mdc` & compaction anchor**: `ctx.tools.guard()` unions global and per-session deny scopes and binds real DSH `skill` activations (with 128-session LRU); splits `.mdc` rules into static prefix (`order: 130` `alwaysApply`) and dynamic tail (`order: 260` `globs` with Windows/POSIX normalization and `**` matching), plus an `order: 265` `<active_grafted_skills>` anchor preserving active skills and unread sections across compaction.
 - **SHA-256 script approval & isolated fork runner**: `graft_run_script` enforces `realpath` containment under `scripts/`, triggers a `ctx.userQuestions.ask` approval card showing the script's SHA-256 and countdown on first run, scrubs `DSH_*` host env vars (preserving `SystemRoot`/`COMSPEC`/`PATHEXT` on Windows), and supports LEV-7 background Jobs; `graft_run_forked` runs `context: fork` skills in an isolated read-only subagent.
@@ -197,6 +197,15 @@ Common configuration and volatile keys (full types in [types.d.ts](types.d.ts)):
 | Cordis ID | `perrylink-skill-graft` (Cordis 4.3 + upstream `4.0.0-rc.17` forward-compat: dual-track `provide`, synchronous Standard Schema V1 `schema`, zero-leak `fiber.signal` cancellation) |
 | OS | Windows, macOS, Linux (pure Node ESM, zero native binaries) |
 | Models | Any (adapts automatically to default PTC `run_code` and classic tool-calling modes) |
+
+<!-- automd:compatible-skills -->
+### Verified Compatible External Skills (278/311 Repositories, 89.4%)
+
+Automated sandbox verification across **311 deduplicated external repositories** (GitHub Top, Claude ecosystem, WorkBuddy, ClawHub, Cursor `.mdc`, `skills.sh`): **278 repositories compatible (89.4%; 89.4% excluding clone timeouts)** with **18,354+ individual skills admitted** and zero unresolved importer/runtime gaps.
+
+- Representative verified repos: `github:mattpocock/skills` (39) · `github:obra/superpowers` (15) · `github:multica-ai/andrej-karpathy-skills` (2) · `github:DietrichGebert/ponytail` (15) · `github:anthropics/skills` (18) · `github:nextlevelbuilder/ui-ux-pro-max-skill` (13)
+- Full catalog with copy-pasteable `/graft add` commands: [docs/COMPATIBLE_SKILLS.md](docs/COMPATIBLE_SKILLS.md)
+<!-- /automd:compatible-skills -->
 
 ## FAQ
 

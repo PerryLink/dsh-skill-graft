@@ -81,7 +81,7 @@ Todos los plugins de PerryLink pueden explorarse en el marketplace integrado de 
 ## Capacidades principales
 
 - **Descubrimiento multifuente y desempaquetado seguro**: Detecta `**/SKILL.md` anidados (profundidad `<= 4`) y `.cursor/rules/*.mdc`; desempaqueta plugins de Claude Code extrayendo solo `skills/` y `commands/`; aísla clones de GitHub con listas blancas estrictas, `GIT_CONFIG_NOSYSTEM=1` y SHA de 40 caracteres; elimina `install`/`postinstall` de ClawHub y los aísla en cuarentena.
-- **Compuerta Capa 1 y lockfile v2 atómico**: Ejecuta `SEC-001`–`SEC-010` (bloqueando path traversal, symlinks, caracteres Unicode ocultos, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc` y `base64 -d | sh`); persiste lockfile y telemetría de forma atómica con `writeFileAtomic`.
+- **Compuerta Capa 1 y lockfile v2 atómico**: Ejecuta `SEC-001`–`SEC-011` (bloqueando path traversal, symlinks, caracteres Unicode ocultos, `curl \ | sh`, PowerShell `iwr/irm | iex` / `-enc` y `base64 -d | sh`); persiste lockfile y telemetría de forma atómica con `writeFileAtomic`.
 - **Búsqueda BM25 (EN/CJK), PTC y fragmentación antitruncamiento**: `graft_search` utiliza BM25 ponderado sin dependencias; adapta el modo `run_code` con `tools.*`; fragmenta documentos de más de `6,000` caracteres y devuelve `recoveryHint` accionables en errores de `graft_read_section` / `graft_run_script`.
 - **Guarda por sesión, `.mdc` en doble capa KV-Cache y ancla anticompresión**: `ctx.tools.guard()` combina ámbitos global y por sesión; divide `.mdc` en prefijo estático (`order: 130`) y cola dinámica (`order: 260`), añade `<active_grafted_skills>` (`order: 265`) y prepara compatibilidad directa con Cordis `4.0.0-rc.17` (`provide` dual, Standard Schema V1 `schema`, cancelación `fiber.signal` sin fugas).
 - **Aprobación SHA-256 de scripts y ejecución aislada `fork`**: `graft_run_script` valida contención `realpath` dentro de `scripts/`, muestra tarjeta de aprobación con SHA-256 y cuenta atrás, limpia variables `DSH_*` y soporta trabajos en segundo plano LEV-7; `graft_run_forked` ejecuta skills `context: fork` en un subagente aislado de solo lectura.
@@ -111,6 +111,15 @@ Todos los plugins de PerryLink pueden explorarse en el marketplace integrado de 
 - **Límites**: Los plugins de DSH comparten proceso con el anfitrión; `ctx.sandbox` restringe escritura en disco, no actúa como firewall de red a nivel de SO. Consulta [SECURITY.md](SECURITY.md) y [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Capacidades declaradas**: `fs:read`, `fs:write`, `subprocess`, `network:egress`, `credentials:read`, `system-prompt:write`, `tools:register` y etiqueta `prompt-modification` (usada exclusivamente para añadir reglas pasivas `.mdc` según `globs`).
 - **Compatibilidad**: DSH `^0.4.1-alpha.1` (`DSC-14` `DSH-ENTRY runtime` PASS, 31 pruebas de regresión y suite E2E `scripts/e2e-smoke.mjs`), Cordis 4.3 + compatibilidad avanzada `4.0.0-rc.17`, Node.js `^24.22.3 || >=26.13.1`, Windows / macOS / Linux.
+
+<!-- automd:compatible-skills -->
+### Skills externos verificados (278/311 repositorios, 89.4%)
+
+Verificación automatizada en sandbox sobre **311 repositorios externos deduplicados**: **278 repositorios compatibles (89.4%; 89.4% excluyendo timeouts)** y **18,354+ skills admitidos** sin brechas de importación o ejecución.
+
+- Repositorios destacados: `github:mattpocock/skills` (39) · `github:obra/superpowers` (15) · `github:multica-ai/andrej-karpathy-skills` (2) · `github:DietrichGebert/ponytail` (15) · `github:anthropics/skills` (18) · `github:nextlevelbuilder/ui-ux-pro-max-skill` (13)
+- Catálogo completo con comandos `/graft add`: [docs/COMPATIBLE_SKILLS.md](docs/COMPATIBLE_SKILLS.md)
+<!-- /automd:compatible-skills -->
 
 ## Desarrollo y licencia
 
