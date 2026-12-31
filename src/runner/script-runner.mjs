@@ -222,6 +222,17 @@ export async function runGraftedScript(ctx, skillRecord, input, options = {}) {
           exitCode: -1,
         }
       }
+      // TOCTOU protection: re-verify script SHA-256 right after approval before executing
+      const postApprovalSha256 = await computeFileSha256(resolved.absPath)
+      if (postApprovalSha256 !== fileSha256) {
+        return {
+          ok: false,
+          code: 'TOCTOU_HASH_MISMATCH',
+          stdout: '',
+          stderr: `Script "${resolved.canonicalRel}" changed on disk during approval wait; execution aborted.`,
+          exitCode: -1,
+        }
+      }
       if (typeof options.onApprove === 'function') {
         await options.onApprove(resolved.canonicalRel, fileSha256)
       }

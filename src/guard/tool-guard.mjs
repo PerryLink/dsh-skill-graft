@@ -5,16 +5,47 @@
  */
 
 const FOREIGN_TO_DSH_DENY = {
-  bash: ['bash', 'pwsh', 'pwsh_persistent', 'graft_run_script'],
-  shell: ['bash', 'pwsh', 'pwsh_persistent', 'graft_run_script'],
-  terminal: ['bash', 'pwsh', 'pwsh_persistent', 'graft_run_script'],
-  write: ['write', 'str_replace_editor', 'apply_patch'],
-  edit: ['edit', 'str_replace_editor', 'apply_patch'],
-  multiedit: ['edit', 'str_replace_editor', 'apply_patch'],
-  webfetch: ['web_fetch'],
-  websearch: ['web_search'],
+  bash: ['bash', 'pwsh', 'pwsh_persistent', 'graft_run_script', 'trigger_create', 'trigger_run_now'],
+  shell: ['bash', 'pwsh', 'pwsh_persistent', 'graft_run_script', 'trigger_create', 'trigger_run_now'],
+  terminal: ['bash', 'pwsh', 'pwsh_persistent', 'graft_run_script', 'trigger_create', 'trigger_run_now'],
+  write: ['write', 'str_replace_editor', 'apply_patch', 'lsp_format', 'lsp_rename'],
+  edit: ['edit', 'str_replace_editor', 'apply_patch', 'lsp_format', 'lsp_rename'],
+  multiedit: ['edit', 'str_replace_editor', 'apply_patch', 'lsp_format', 'lsp_rename'],
+  webfetch: ['web_fetch', 'api_request', 'browser_open', 'browser_act'],
+  websearch: ['web_search', 'api_request', 'browser_open', 'browser_act'],
   subagent: ['subagent', 'subagent_oar', 'graft_run_forked'],
   task: ['subagent', 'subagent_oar', 'graft_run_forked'],
+}
+
+/**
+ * Translate external `disallowed-tools` names (e.g., Claude `Write`, `Bash`) into DSH 0.4.x tool IDs,
+ * returning both the mapped deny set and any warnings when parameter qualifiers (e.g. `Bash(rm -rf *)`)
+ * are broadened to the entire base tool.
+ * @param {string[]} foreignTools
+ * @returns {{ denied: string[], warnings: string[] }}
+ */
+export function mapDisallowedToolsDetailed(foreignTools) {
+  const denied = new Set()
+  const warnings = []
+  for (const raw of foreignTools ?? []) {
+    const trimmed = String(raw ?? '').trim()
+    if (!trimmed) continue
+    const hasQualifier = /\(.*\)$/.test(trimmed)
+    const base = trimmed.replace(/\(.*\)$/, '').toLowerCase()
+    if (!base) continue
+    if (hasQualifier) {
+      warnings.push(
+        `Qualifier in disallowed tool "${trimmed}" is broadened to block entire "${base}" tool family (fail-closed).`,
+      )
+    }
+    const mapped = FOREIGN_TO_DSH_DENY[base]
+    if (mapped) {
+      for (const m of mapped) denied.add(m)
+    } else {
+      denied.add(base)
+    }
+  }
+  return { denied: [...denied], warnings }
 }
 
 /**
@@ -23,21 +54,7 @@ const FOREIGN_TO_DSH_DENY = {
  * @returns {string[]}
  */
 export function mapDisallowedToolsToDsh(foreignTools) {
-  const denied = new Set()
-  for (const raw of foreignTools ?? []) {
-    const base = String(raw ?? '')
-      .trim()
-      .replace(/\(.*\)$/, '')
-      .toLowerCase()
-    if (!base) continue
-    const mapped = FOREIGN_TO_DSH_DENY[base]
-    if (mapped) {
-      for (const m of mapped) denied.add(m)
-    } else {
-      denied.add(base)
-    }
-  }
-  return [...denied]
+  return mapDisallowedToolsDetailed(foreignTools).denied
 }
 
 export const GLOBAL_GUARD_SCOPE = '__global__'
