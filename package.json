@@ -19,7 +19,7 @@
     "cordis.patch.yml",
     "types.d.ts",
     "README.md",
-    "README.*.md",
+    "README-*.md",
     "ARCHITECTURE.md",
     "SECURITY.md",
     "CHANGELOG.md",
@@ -80,7 +80,9 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "test:e2e": "node scripts/e2e-smoke.mjs"
+    "test:e2e": "node scripts/e2e-smoke.mjs",
+    "check:readmes": "node scripts/check-readme-sync.mjs",
+    "check": "node --test test/*.test.mjs && node scripts/check-readme-sync.mjs"
   },
   "homepage": "https://github.com/PerryLink/dsh-skill-graft#readme",
   "repository": {
