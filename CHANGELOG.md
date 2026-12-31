@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-31
+
+### Security
+
+- Expand the foreign-tool deny mapping to cover addon write/network/exec tools and re-verify approved script SHA-256 hashes before execution (TOCTOU protection).
+
+### Changed
+
+- Standardize 11-language READMEs and add the 11-language README sync gate.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
