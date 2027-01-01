@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Skill Graft",
+    "description": "Guarded DSH 0.4.x runtime for external Agent Skills (SKILL.md, skills.sh, ClawHub, Cursor .mdc) with supply-chain gates, chunking, TOCTOU script approval, and bundle graduation.",
+    "detail": "docs/MARKET-en.md"
+  }
+}

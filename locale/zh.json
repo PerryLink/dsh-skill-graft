@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "外部技能安全嫁接",
+    "description": "面向 DSH 0.4.x 的外部 Agent Skill 安全嫁接运行时：供应链静态审计、超长防截断分片、SHA-256 + TOCTOU 脚本审批与原生毕业。",
+    "detail": "docs/MARKET-zh.md"
+  }
+}

@@ -4,20 +4,24 @@
   "description": "DSH 0.4.x native runtime to safely graft external Agent Skills (SKILL.md, skills.sh, ClawHub, Claude/Cursor) with PTC adaptation, section chunking, supply-chain security gates, and native plugin graduation.",
   "license": "Apache-2.0",
   "author": "PerryLink",
+  "icon": "icon.svg",
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./types.d.ts",
   "exports": {
     ".": "./src/index.mjs",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
+    "docs/*.md",
     "docs/assets/*",
-    "docs/COMPATIBLE_SKILLS.md",
     "cordis.patch.yml",
     "types.d.ts",
+    "icon.svg",
+    "locale/*.json",
     "README.md",
     "README-*.md",
     "ARCHITECTURE.md",
@@ -76,6 +80,36 @@
         "status": "not-measured",
         "evidence": null
       }
+    }
+  },
+  "dshWorkshop": {
+    "schema": "omdsh-workshop-package/v1",
+    "type": "plugin",
+    "integration": {
+      "protocol": "harness-profile",
+      "artifact": "cordis.patch.yml"
+    },
+    "install": {
+      "mode": "transactional",
+      "adapter": "profile-bundle",
+      "failurePolicy": "generation-rollback",
+      "touchesCurrentBeforeActivation": false
+    },
+    "lifecycle": {
+      "activation": "restart-profile",
+      "dispose": "supported"
+    },
+    "permissions": [
+      "filesystem:read",
+      "filesystem:write",
+      "subprocess:approved-sha256",
+      "network:opt-in-skill-fetch",
+      "system-prompt:write"
+    ],
+    "compatibility": {
+      "dshVersions": [
+        "0.4.1-alpha.1"
+      ]
     }
   },
   "scripts": {
