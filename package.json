@@ -17,7 +17,9 @@
   "files": [
     "src",
     "docs/*.md",
-    "docs/assets/*",
+    "!docs/README-vNext-draft.md",
+    "!docs/SCREENSHOT-STORYBOARD.md",
+    "docs/assets/*.svg",
     "cordis.patch.yml",
     "types.d.ts",
     "icon.svg",

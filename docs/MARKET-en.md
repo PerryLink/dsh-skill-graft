@@ -43,3 +43,9 @@ Run `/graft add local:<skill-dir>` in a session to audit and import a local `SKI
 | `autoHydrate` | `true` | Auto-restore grafted skills and trust levels on cold restart |
 | `volatileConfig.catalogBudgetChars` | `8000` | Character budget for the skill catalog index |
 | `volatileConfig.defaultTimeoutMs` | `30000` | Default timeout (ms) for remote fetches and script approvals |
+
+## Security & Privacy Boundaries
+
+- **Pre-admission static supply-chain gates**: Every external `SKILL.md`, `.mdc`, or package runs `SEC-001`–`SEC-011` checks blocking path traversal, symlink escapes, hidden characters, and pipe-to-shell commands.
+- **SHA-256 approval & TOCTOU re-verification**: `graft_run_script` requires explicit SHA-256 approval before first execution, re-verifies the snapshot hash immediately before launch, and strips sensitive host `DSH_*` environment variables.
+- **Scoped persistence & opt-in egress**: Content-addressed snapshots and lockfiles live solely under `~/.dsh/skill-graft/` (`0o700` / `0o600`), outbound fetches occur only on explicit remote `/graft add`, and built-in DSH skills are never overridden.

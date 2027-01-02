@@ -43,3 +43,9 @@ dsh plugin --profile web add dsh-skill-graft
 | `autoHydrate` | `true` | 冷重启时自动恢复所有已嫁接技能与信任等级 |
 | `volatileConfig.catalogBudgetChars` | `8000` | 技能目录索引字符预算上限 |
 | `volatileConfig.defaultTimeoutMs` | `30000` | 远程拉取与脚本审批超时时间（毫秒） |
+
+## 安全与隐私边界
+
+- **入库前静态供应链闸门**：所有外部 `SKILL.md` / `.mdc` / 插件包入库前均经 `SEC-001`–`SEC-011` 硬拦截路径穿越、符号链接越界、隐藏字符及管道下载执行。
+- **脚本 SHA-256 审批与 TOCTOU 二次复核**：`graft_run_script` 首次运行需用户显式审批哈希，执行前二次校验内容寻址快照哈希并擦除 `DSH_*` 等宿主敏感环境变量。
+- **权限最小化与零项目污染**：内容寻址库与锁文件独立存于 `~/.dsh/skill-graft/`（`0o700` / `0o600`），网络出站仅在用户主动调用远程 `/graft add` 时触发，且不覆盖宿主内置技能。
